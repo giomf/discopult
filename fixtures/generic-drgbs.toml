@@ -1,0 +1,2 @@
+name = "Generic Dimmer RGB Strobe"
+channels = ["Dimmer", "Red", "Green", "Blue", "Strobe"]

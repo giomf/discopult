@@ -53,7 +53,7 @@ async fn client(socket: WebSocket, state: Arc<AppState>) {
 }
 
 fn full(state: &AppState) -> ServerMsg {
-    ServerMsg::Full { values: state.universe.lock().unwrap().to_vec() }
+    ServerMsg::Full { values: state.universe.lock().unwrap().to_vec(), fixtures: state.fixtures.clone() }
 }
 
 async fn send(sink: &mut SplitSink<WebSocket, Message>, msg: &ServerMsg) -> Result<(), axum::Error> {
@@ -82,7 +82,7 @@ mod tests {
 
     #[test]
     fn set_updates_and_broadcasts_and_rejects_out_of_range() {
-        let state = AppState::new();
+        let state = AppState::new(vec![]);
         let mut rx = state.tx.subscribe();
         apply(&state, 1, ClientMsg::Set { ch: 511, v: 42 });
         assert_eq!(state.universe.lock().unwrap()[511], 42);

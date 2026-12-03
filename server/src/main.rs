@@ -1,4 +1,5 @@
 mod output;
+mod project;
 mod uart;
 mod ws;
 
@@ -9,19 +10,21 @@ use axum::Router;
 use axum::http::{StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use discopult_protocol::{ServerMsg, UNIVERSE};
+use discopult_protocol::{Fixture, ServerMsg, UNIVERSE};
 use tokio::sync::broadcast;
 
 /// Shared by the web side and the output thread. The server owns all state.
 pub struct AppState {
     pub universe: Mutex<[u8; UNIVERSE]>,
+    /// The project's patch; fixed while running.
+    pub fixtures: Vec<Fixture>,
     /// (sending client id, message); each client skips its own messages.
     pub tx: broadcast::Sender<(u64, ServerMsg)>,
 }
 
 impl AppState {
-    pub fn new() -> Self {
-        Self { universe: Mutex::new([0; UNIVERSE]), tx: broadcast::channel(1024).0 }
+    pub fn new(fixtures: Vec<Fixture>) -> Self {
+        Self { universe: Mutex::new([0; UNIVERSE]), fixtures, tx: broadcast::channel(1024).0 }
     }
 }
 
@@ -43,7 +46,11 @@ async fn main() -> anyhow::Result<()> {
     };
     log::info!("DMX output: {port}");
 
-    let state = Arc::new(AppState::new());
+    let data = std::path::PathBuf::from(std::env::var_os("DISCOPULT_DATA").unwrap_or_else(|| ".".into()));
+    let (project, fixtures) = project::load(&data, std::env::var("DISCOPULT_PROJECT").ok().as_deref())?;
+    log::info!("project '{project}' from {}: {} fixtures", data.display(), fixtures.len());
+
+    let state = Arc::new(AppState::new(fixtures));
     output::spawn(port, state.clone());
 
     let app = Router::new()

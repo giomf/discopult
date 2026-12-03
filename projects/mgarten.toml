@@ -1,0 +1,46 @@
+# Patch: which fixture (file in fixtures/, without .toml) sits at which DMX address (1-512)
+
+[[patch]]
+name = "LED 1"
+fixture = "marslite-led-8ch"
+address = 1
+
+[[patch]]
+name = "LED 2"
+fixture = "marslite-led-8ch"
+address = 9
+
+[[patch]]
+name = "LED 3"
+fixture = "marslite-led-8ch"
+address = 17
+
+[[patch]]
+name = "LED 4"
+fixture = "marslite-led-8ch"
+address = 25
+
+[[patch]]
+name = "LED 5"
+fixture = "marslite-led-8ch"
+address = 33
+
+[[patch]]
+name = "LED 6"
+fixture = "marslite-led-8ch"
+address = 41
+
+[[patch]]
+name = "LED 7"
+fixture = "marslite-led-8ch"
+address = 49
+
+[[patch]]
+name = "LED 8"
+fixture = "marslite-led-8ch"
+address = 57
+
+[[patch]]
+name = "Dimmer"
+fixture = "generic-dimmer"
+address = 510

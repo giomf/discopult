@@ -134,14 +134,17 @@
               description = "discopult DMX lighting desk";
               wantedBy = [ "multi-user.target" ];
               after = [ "network.target" ];
+              # fixtures/ and projects/ go into /var/lib/discopult (e.g. with `just pi`)
               environment = {
                 DISCOPULT_ADDR = "0.0.0.0:${toString cfg.port}";
+                DISCOPULT_DATA = "/var/lib/discopult";
               }
               // lib.optionalAttrs (cfg.uart != null) { DISCOPULT_UART = cfg.uart; };
               serviceConfig = {
                 ExecStart = lib.getExe cfg.package;
                 DynamicUser = true;
                 SupplementaryGroups = [ "dialout" ]; # access to the UART
+                StateDirectory = "discopult";
                 Restart = "always";
                 RestartSec = 1;
                 NoNewPrivileges = true;

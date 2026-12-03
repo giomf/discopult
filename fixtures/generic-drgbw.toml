@@ -1,0 +1,2 @@
+name = "Generic Dimmer RGBW"
+channels = ["Dimmer", "Red", "Green", "Blue", "White"]

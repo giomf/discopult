@@ -1,0 +1,2 @@
+name = "Generic RGBWA"
+channels = ["Red", "Green", "Blue", "White", "Amber"]

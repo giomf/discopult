@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 
-use discopult_protocol::{ClientMsg, ServerMsg, UNIVERSE};
+use discopult_protocol::{ClientMsg, Fixture, ServerMsg, UNIVERSE};
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
@@ -25,7 +25,7 @@ fn send(msg: &ClientMsg) {
 }
 
 // shortcut: no auto-reconnect, the status shows "offline" and the user reloads; add backoff reconnect later
-fn connect(chans: Vec<RwSignal<u8>>, online: RwSignal<bool>) {
+fn connect(chans: Vec<RwSignal<u8>>, fixtures: RwSignal<Vec<Fixture>>, online: RwSignal<bool>) {
     let loc = web_sys::window().expect("window").location();
     let scheme = if loc.protocol().is_ok_and(|p| p == "https:") { "wss" } else { "ws" };
     let url = format!("{scheme}://{}/ws", loc.host().expect("location host"));
@@ -34,10 +34,11 @@ fn connect(chans: Vec<RwSignal<u8>>, online: RwSignal<bool>) {
     let on_message = Closure::<dyn FnMut(MessageEvent)>::new(move |e: MessageEvent| {
         let Some(text) = e.data().as_string() else { return };
         match serde_json::from_str(&text) {
-            Ok(ServerMsg::Full { values }) => {
+            Ok(ServerMsg::Full { values, fixtures: patch }) => {
                 for (sig, v) in chans.iter().zip(values) {
                     sig.set(v);
                 }
+                fixtures.set(patch);
             }
             Ok(ServerMsg::Ch { ch, v }) => {
                 if let Some(sig) = chans.get(usize::from(ch)) {
@@ -59,32 +60,91 @@ fn connect(chans: Vec<RwSignal<u8>>, online: RwSignal<bool>) {
     SOCKET.set(Some(ws));
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Fixtures,
+    Dmx,
+}
+
 #[component]
 fn App() -> impl IntoView {
-    // one signal per channel: a change re-renders only that fader
+    // one signal per channel: a change re-renders only that fader; both tabs share them
     let chans: Vec<RwSignal<u8>> = (0..UNIVERSE).map(|_| RwSignal::new(0)).collect();
+    let fixtures = RwSignal::new(Vec::<Fixture>::new());
     let online = RwSignal::new(false);
-    connect(chans.clone(), online);
+    let tab = RwSignal::new(Tab::Fixtures);
+    connect(chans.clone(), fixtures, online);
 
     view! {
         <header>
             <h1>"discopult"</h1>
+            <nav>
+                <button class:active=move || tab.get() == Tab::Fixtures on:click=move |_| tab.set(Tab::Fixtures)>
+                    "Fixtures"
+                </button>
+                <button class:active=move || tab.get() == Tab::Dmx on:click=move |_| tab.set(Tab::Dmx)>
+                    "DMX"
+                </button>
+            </nav>
             <span class="status" class:online=move || online.get()>
                 {move || if online.get() { "online" } else { "offline – reload to reconnect" }}
             </span>
         </header>
+        {move || match tab.get() {
+            Tab::Fixtures => view! { <FixtureView fixtures=fixtures chans=chans.clone() /> }.into_any(),
+            Tab::Dmx => view! { <DmxView chans=chans.clone() /> }.into_any(),
+        }}
+    }
+}
+
+/// Faders grouped per patched fixture, labelled with the channel names.
+#[component]
+fn FixtureView(fixtures: RwSignal<Vec<Fixture>>, chans: Vec<RwSignal<u8>>) -> impl IntoView {
+    view! {
+        <main class="fixtures">
+            {move || {
+                fixtures
+                    .get()
+                    .into_iter()
+                    .map(|Fixture { name, model, address, channels }| {
+                        let first = usize::from(address) - 1;
+                        let faders = channels
+                            .into_iter()
+                            .enumerate()
+                            .filter_map(|(i, label)| {
+                                let ch = first + i;
+                                chans.get(ch).map(|&value| view! { <Fader ch={ch as u16} value=value label=label /> })
+                            })
+                            .collect_view();
+                        view! {
+                            <section class="fixture">
+                                <h2>{name} <small>{format!("{model} · {address}")}</small></h2>
+                                <div class="faders">{faders}</div>
+                            </section>
+                        }
+                    })
+                    .collect_view()
+            }}
+        </main>
+    }
+}
+
+/// All 512 channels, labelled with their DMX address.
+#[component]
+fn DmxView(chans: Vec<RwSignal<u8>>) -> impl IntoView {
+    view! {
         <main class="desk">
             {chans
                 .into_iter()
                 .enumerate()
-                .map(|(ch, value)| view! { <Fader ch={ch as u16} value=value /> })
+                .map(|(ch, value)| view! { <Fader ch={ch as u16} value=value label={(ch + 1).to_string()} /> })
                 .collect_view()}
         </main>
     }
 }
 
 #[component]
-fn Fader(ch: u16, value: RwSignal<u8>) -> impl IntoView {
+fn Fader(ch: u16, value: RwSignal<u8>, label: String) -> impl IntoView {
     view! {
         <label class="fader">
             <span class="val">{move || value.get()}</span>
@@ -99,7 +159,7 @@ fn Fader(ch: u16, value: RwSignal<u8>) -> impl IntoView {
                     send(&ClientMsg::Set { ch, v });
                 }
             />
-            <span class="ch">{ch + 1}</span>
+            <span class="ch" title={format!("DMX {}", ch + 1)}>{label}</span>
         </label>
     }
 }

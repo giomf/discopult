@@ -1,0 +1,2 @@
+name = "Marslite LED 8ch"
+channels = ["Dimmer", "Strobe", "Red", "Green", "Blue", "White", "Yellow", "Purple"]

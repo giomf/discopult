@@ -5,6 +5,8 @@
   --accent: #f5a623;
   --bad: #e5484d;
   --good: #46a758;
+  --panel: #1c1c1c;
+  --border: #333;
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--fg); font: 14px system-ui, sans-serif; }
@@ -28,4 +30,20 @@ h1 { margin: 0; font-size: 1.2rem; }
   touch-action: none; /* dragging a fader must not scroll the page */
 }
 .val { font-variant-numeric: tabular-nums; }
-.ch { color: var(--muted); font-size: 0.8rem; }
+.ch { color: var(--muted); font-size: 0.8rem; max-width: 64px; text-align: center; overflow-wrap: anywhere; }
+nav { display: flex; gap: 4px; }
+nav button {
+  background: none;
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 4px 12px;
+  font: inherit;
+  cursor: pointer;
+}
+nav button.active { color: var(--fg); border-color: var(--accent); }
+.fixtures { display: flex; flex-wrap: wrap; gap: 16px; padding: 8px 16px; }
+.fixture { background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 8px 12px; }
+.fixture h2 { margin: 0 0 8px; font-size: 1rem; }
+.fixture small { color: var(--muted); font-weight: normal; margin-left: 0.5em; }
+.faders { display: flex; gap: 8px; }
