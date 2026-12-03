@@ -29,6 +29,40 @@
           in
           f pkgs (pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml)
         );
+
+      # works for native and cross pkgs: trunk/wasm-bindgen run on the build machine
+      mkPackage =
+        pkgs: toolchain:
+        let
+          rustPlatform = pkgs.makeRustPlatform {
+            cargo = toolchain;
+            rustc = toolchain;
+          };
+        in
+        rustPlatform.buildRustPackage {
+          pname = "discopult";
+          version = "0.1.0";
+          src = ./.;
+          cargoLock.lockFile = ./Cargo.lock;
+          # wasm-bindgen-cli must be the same version as wasm-bindgen in Cargo.lock (pinned in ui/Cargo.toml)
+          nativeBuildInputs = [
+            pkgs.buildPackages.trunk
+            pkgs.buildPackages.wasm-bindgen-cli
+          ];
+          # UI first: the server embeds ui/dist at compile time
+          preBuild = ''
+            export HOME=$TMPDIR
+            (cd ui && trunk build --release --offline)
+          '';
+          cargoBuildFlags = [ "-p" "discopult" ];
+          cargoTestFlags = [
+            "-p"
+            "discopult"
+            "-p"
+            "discopult-protocol"
+          ];
+          meta.mainProgram = "discopult";
+        };
     in
     {
       devShells = forAll (
@@ -45,41 +79,22 @@
         }
       );
 
-      packages = forAll (
-        pkgs: toolchain:
-        let
-          rustPlatform = pkgs.makeRustPlatform {
-            cargo = toolchain;
-            rustc = toolchain;
-          };
-        in
-        {
-          default = rustPlatform.buildRustPackage {
-            pname = "discopult";
-            version = "0.1.0";
-            src = ./.;
-            cargoLock.lockFile = ./Cargo.lock;
-            # wasm-bindgen-cli must be the same version as wasm-bindgen in Cargo.lock (pinned in ui/Cargo.toml)
-            nativeBuildInputs = [
-              pkgs.trunk
-              pkgs.wasm-bindgen-cli
-            ];
-            # UI first: the server embeds ui/dist at compile time
-            preBuild = ''
-              export HOME=$TMPDIR
-              (cd ui && trunk build --release --offline)
-            '';
-            cargoBuildFlags = [ "-p" "discopult" ];
-            cargoTestFlags = [
-              "-p"
-              "discopult"
-              "-p"
-              "discopult-protocol"
-            ];
-            meta.mainProgram = "discopult";
-          };
+      packages = nixpkgs.lib.recursiveUpdate (forAll (
+        pkgs: toolchain: {
+          default = mkPackage pkgs toolchain;
         }
-      );
+      )) {
+        # real cross build for the Pi on the laptop, no QEMU: `nix build .#pi`
+        x86_64-linux.pi =
+          let
+            pkgsCross = import nixpkgs {
+              system = "x86_64-linux";
+              crossSystem = nixpkgs.lib.systems.examples.aarch64-multiplatform;
+              overlays = [ rust-overlay.overlays.default ];
+            };
+          in
+          mkPackage pkgsCross (pkgsCross.pkgsBuildHost.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml);
+      };
 
       nixosModules.default =
         {
