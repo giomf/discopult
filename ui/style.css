@@ -1,0 +1,31 @@
+:root {
+  --bg: #111;
+  --fg: #ddd;
+  --muted: #777;
+  --accent: #f5a623;
+  --bad: #e5484d;
+  --good: #46a758;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 14px system-ui, sans-serif; }
+header { display: flex; align-items: baseline; gap: 1rem; padding: 0.5rem 16px; }
+h1 { margin: 0; font-size: 1.2rem; }
+.status { color: var(--bad); }
+.status.online { color: var(--good); }
+.desk {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(40px, 1fr));
+  gap: 8px;
+  padding: 8px 16px;
+}
+.fader { display: flex; flex-direction: column; align-items: center; gap: 4px; }
+.fader input[type="range"] {
+  writing-mode: vertical-lr;
+  direction: rtl; /* 0 at the bottom */
+  height: 140px;
+  width: 28px;
+  accent-color: var(--accent);
+  touch-action: none; /* dragging a fader must not scroll the page */
+}
+.val { font-variant-numeric: tabular-nums; }
+.ch { color: var(--muted); font-size: 0.8rem; }

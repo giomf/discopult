@@ -1,0 +1,5 @@
+[workspace]
+resolver = "3"
+members = ["protocol", "server", "ui"]
+# ui is built for wasm by trunk, not by a plain `cargo build`/`cargo test`
+default-members = ["protocol", "server"]

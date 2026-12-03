@@ -1,0 +1,11 @@
+[build]
+target = "index.html"
+dist = "dist"
+
+# `trunk serve` for UI work; the server (port 8080) handles /ws
+[serve]
+port = 3000
+
+[[proxy]]
+backend = "ws://127.0.0.1:8080/ws"
+ws = true
