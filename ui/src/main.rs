@@ -4,7 +4,7 @@ use discopult_protocol::{ClientMsg, Fixture, ServerMsg, UNIVERSE};
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
-use web_sys::{MessageEvent, WebSocket};
+use web_sys::{HtmlInputElement, MessageEvent, WebSocket};
 
 thread_local! {
     static SOCKET: RefCell<Option<WebSocket>> = const { RefCell::new(None) };
@@ -145,21 +145,57 @@ fn DmxView(chans: Vec<RwSignal<u8>>) -> impl IntoView {
 
 #[component]
 fn Fader(ch: u16, value: RwSignal<u8>, label: String) -> impl IntoView {
+    let set = move |v: u8| {
+        value.set(v);
+        send(&ClientMsg::Set { ch, v });
+    };
     view! {
-        <label class="fader">
-            <span class="val">{move || value.get()}</span>
+        <div class="fader">
+            <div class="track">
+                // scale marks every 25 %, behind the native input
+                <div class="ticks" aria-hidden="true">
+                    {[0, 25, 50, 75, 100]
+                        .into_iter()
+                        .map(|p| view! { <span class="tick" style:bottom=format!("{p}%")></span> })
+                        .collect_view()}
+                </div>
+                <input
+                    type="range"
+                    min="0"
+                    max="255"
+                    aria-label=label.clone()
+                    prop:value=move || value.get().to_string()
+                    on:input=move |ev| set(event_target_value(&ev).parse().unwrap_or(0))
+                />
+            </div>
             <input
-                type="range"
+                class="val"
+                type="number"
                 min="0"
                 max="255"
+                inputmode="numeric"
+                aria-label=format!("{label}: value")
                 prop:value=move || value.get().to_string()
-                on:input=move |ev| {
-                    let v = event_target_value(&ev).parse().unwrap_or(0);
-                    value.set(v);
-                    send(&ClientMsg::Set { ch, v });
-                }
+                // select on focus so typing replaces the value
+                on:focus={|ev| event_target::<HtmlInputElement>(&ev).select()}
+                // applied on Enter or leaving the field
+                on:change={move |ev| match event_target_value(&ev).trim().parse::<i64>() {
+                    Ok(n) => set(n.clamp(0, 255) as u8),
+                    // not a number: show the current value again
+                    Err(_) => value.set(value.get_untracked()),
+                }}
             />
+            <button
+                class="kill"
+                // braces: a bare `>` would end the tag inside view!
+                class:live={move || value.get() > 0}
+                title="Kill (to 0)"
+                aria-label=format!("{label}: kill")
+                on:click=move |_| set(0)
+            >
+                "✕"
+            </button>
             <span class="ch" title={format!("DMX {}", ch + 1)}>{label}</span>
-        </label>
+        </div>
     }
 }

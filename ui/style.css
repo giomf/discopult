@@ -16,20 +16,57 @@ h1 { margin: 0; font-size: 1.2rem; }
 .status.online { color: var(--good); }
 .desk {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(40px, 1fr));
-  gap: 8px;
+  grid-template-columns: repeat(auto-fill, minmax(57px, 1fr)); /* 44px fader + padding + divider */
+  gap: 12px 0; /* columns are split by the fader divider instead */
   padding: 8px 16px;
 }
-.fader { display: flex; flex-direction: column; align-items: center; gap: 4px; }
-.fader input[type="range"] {
+.fader {
+  --cap-h: 20px;
+  --groove: linear-gradient(to right, transparent calc(50% - 3px), #000 calc(50% - 3px) calc(50% + 3px), transparent 0);
+  --cap: linear-gradient(to bottom, #6a6a6a, #3a3a3a 45%, var(--accent) 45% 55%, #3a3a3a 55%, #262626);
+  display: flex; flex-direction: column; align-items: center; gap: 4px;
+  padding: 0 6px;
+}
+.track { position: relative; width: 44px; height: 160px; }
+/* inset by half the cap so a mark lines up with the cap's centre line at that value */
+.ticks { position: absolute; inset: calc(var(--cap-h) / 2) 0; pointer-events: none; }
+.tick {
+  position: absolute; left: 0; right: 0; height: 1px; transform: translateY(50%);
+  background: linear-gradient(to right, var(--muted) 0 9px, transparent 9px calc(100% - 9px), var(--muted) calc(100% - 9px));
+}
+.track input[type="range"] {
+  position: absolute; inset: 0; width: 100%; height: 100%; margin: 0;
+  -webkit-appearance: none; appearance: none; background: transparent;
   writing-mode: vertical-lr;
   direction: rtl; /* 0 at the bottom */
-  height: 140px;
-  width: 28px;
-  accent-color: var(--accent);
   touch-action: none; /* dragging a fader must not scroll the page */
+  cursor: grab;
 }
-.val { font-variant-numeric: tabular-nums; }
+/* track as wide as the cap, groove drawn in the middle: no thumb centring needed */
+.track input[type="range"]::-webkit-slider-runnable-track { width: 100%; height: 100%; background: var(--groove); }
+.track input[type="range"]::-moz-range-track { width: 100%; height: 100%; background: var(--groove); }
+.track input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none; appearance: none;
+  width: 44px; height: var(--cap-h); border: 1px solid #000; border-radius: 3px; background: var(--cap);
+}
+.track input[type="range"]::-moz-range-thumb {
+  width: 44px; height: var(--cap-h); border: 1px solid #000; border-radius: 3px; background: var(--cap);
+}
+.track input[type="range"]:focus-visible::-webkit-slider-thumb { outline: 2px solid var(--fg); }
+.track input[type="range"]:focus-visible::-moz-range-thumb { outline: 2px solid var(--fg); }
+.kill {
+  width: 44px; height: 32px; border: 1px solid var(--border); border-radius: 4px;
+  background: var(--panel); color: var(--muted); font: inherit; cursor: pointer;
+}
+.kill.live { background: var(--bad); border-color: var(--bad); color: #fff; }
+.val {
+  width: 44px; padding: 2px 0; text-align: center;
+  background: var(--panel); color: var(--fg); border: 1px solid var(--border); border-radius: 4px;
+  font: inherit; font-variant-numeric: tabular-nums;
+  -moz-appearance: textfield; appearance: textfield; /* no spin arrows, too narrow */
+}
+.val::-webkit-outer-spin-button, .val::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+.val:focus { outline: none; border-color: var(--accent); }
 .ch { color: var(--muted); font-size: 0.8rem; max-width: 64px; text-align: center; overflow-wrap: anywhere; }
 nav { display: flex; gap: 4px; }
 nav button {
@@ -46,4 +83,6 @@ nav button.active { color: var(--fg); border-color: var(--accent); }
 .fixture { background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 8px 12px; }
 .fixture h2 { margin: 0 0 8px; font-size: 1rem; }
 .fixture small { color: var(--muted); font-weight: normal; margin-left: 0.5em; }
-.faders { display: flex; gap: 8px; }
+.faders { display: flex; }
+/* divider between neighbouring faders */
+.fader + .fader { border-left: 1px solid var(--border); }
