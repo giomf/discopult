@@ -55,14 +55,17 @@ async fn main() -> anyhow::Result<()> {
     let data = PathBuf::from(std::env::var_os("DISCOPULT_DATA").unwrap_or_else(|| ".".into()));
     let project = project::load(&data, std::env::var("DISCOPULT_PROJECT").ok().as_deref())?;
     log::info!(
-        "project '{}' from {}: {} fixtures, {} functions",
+        "project '{}' from {}: {} fixtures, {} functions, {} widgets",
         project.name,
         project.path.display(),
         project.fixtures.len(),
-        project.functions.len()
+        project.functions.len(),
+        project.panel.len()
     );
 
-    let state = Arc::new(AppState::new(Live::new(project.fixtures, project.functions), project.path));
+    let mut live = Live::new(project.fixtures, project.functions);
+    live.panel = project.panel;
+    let state = Arc::new(AppState::new(live, project.path));
     output::spawn(port, state.clone());
     tokio::spawn(ws::output_feed(state.clone()));
 

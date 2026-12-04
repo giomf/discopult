@@ -114,6 +114,20 @@ fn apply(state: &AppState, from: u64, msg: ClientMsg) {
             }
             Err(e) => log::warn!("client {from}: {e}"),
         },
+        ClientMsg::Master { level } => {
+            live.master = level;
+            broadcast(false, ServerMsg::Master { level });
+        }
+        ClientMsg::Blackout { on } => {
+            live.blackout = on;
+            broadcast(false, ServerMsg::Blackout { on });
+        }
+        ClientMsg::PanelSet { widgets } => {
+            live.panel = widgets.clone();
+            broadcast(false, ServerMsg::Panel { widgets });
+            drop(live);
+            save(state);
+        }
         ClientMsg::FunctionDelete { name } => {
             if live.delete(&name) {
                 broadcast(true, live.functions_msg());
@@ -124,17 +138,17 @@ fn apply(state: &AppState, from: u64, msg: ClientMsg) {
     }
 }
 
-/// Write the functions to the project file. Takes the snapshot under `save_lock`, so the last save
+/// Write the functions and the panel to the project file. Takes the snapshot under `save_lock`, so the last save
 /// always has the latest functions even when two clients record at once.
 fn save(state: &AppState) {
     let _guard = state.save_lock.lock().unwrap();
-    let (functions, fixtures) = {
+    let (functions, panel, fixtures) = {
         let live = state.live.lock().unwrap();
-        (live.functions.clone(), live.fixtures.clone())
+        (live.functions.clone(), live.panel.clone(), live.fixtures.clone())
     };
-    if let Err(e) = crate::project::save_functions(&state.project_path, &functions, &fixtures) {
+    if let Err(e) = crate::project::save(&state.project_path, &functions, &panel, &fixtures) {
         // shortcut: only logged, the browser isn't told; functions stay in memory until the next save works
-        log::error!("saving functions failed: {e:#}");
+        log::error!("saving the project failed: {e:#}");
     }
 }
 

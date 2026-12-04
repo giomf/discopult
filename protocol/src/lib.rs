@@ -27,6 +27,55 @@ pub enum ClientMsg {
     /// Editing done (after the record on save): faders back to before EditStart.
     EditEnd,
     FunctionDelete { name: String },
+    /// Grand master: scales the whole output, 255 = full.
+    Master { level: u8 },
+    /// Output dark while on; nothing else changes, so off brings the same look back.
+    Blackout { on: bool },
+    /// Replace the Show panel (sent whole on every edit; it is small).
+    PanelSet { widgets: Vec<Widget> },
+}
+
+/// One control on the Show panel, in grid order. Widgets refer to functions by name; one whose function is
+/// gone stays and does nothing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Widget {
+    /// Plays a function at full: tap on/off, or with `flash` only while held.
+    Button {
+        /// Shown instead of the function name when not empty.
+        #[serde(default)]
+        label: String,
+        function: String,
+        #[serde(default)]
+        flash: bool,
+        /// CSS colour, e.g. "#3b82f6".
+        #[serde(default)]
+        color: String,
+    },
+    /// A function's level.
+    Fader {
+        #[serde(default)]
+        label: String,
+        function: String,
+    },
+    /// Buttons of which only one plays: pressing one turns the others off.
+    Solo {
+        #[serde(default)]
+        label: String,
+        #[serde(default)]
+        buttons: Vec<SoloButton>,
+    },
+}
+
+/// A button in a solo group; always toggles.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SoloButton {
+    #[serde(default)]
+    pub label: String,
+    pub function: String,
+    #[serde(default)]
+    pub color: String,
 }
 
 /// A patched fixture: a fixture file placed at an address by the project.
@@ -103,7 +152,16 @@ pub type Levels = BTreeMap<String, u8>;
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ServerMsg {
     /// Everything, sent on connect (and after a client fell behind).
-    Full { values: Vec<u8>, output: Vec<u8>, fixtures: Vec<Fixture>, functions: Vec<Function>, levels: Levels },
+    Full {
+        values: Vec<u8>,
+        output: Vec<u8>,
+        fixtures: Vec<Fixture>,
+        functions: Vec<Function>,
+        levels: Levels,
+        master: u8,
+        blackout: bool,
+        panel: Vec<Widget>,
+    },
     /// One fader changed.
     Ch { ch: u16, v: u8 },
     /// All faders (after Clear).
@@ -113,6 +171,10 @@ pub enum ServerMsg {
     /// The function list changed (record/delete).
     Functions { functions: Vec<Function>, levels: Levels },
     Level { name: String, level: u8 },
+    Master { level: u8 },
+    Blackout { on: bool },
+    /// The Show panel changed.
+    Panel { widgets: Vec<Widget> },
 }
 
 #[cfg(test)]

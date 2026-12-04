@@ -1,9 +1,9 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 
-use discopult_protocol::{ClientMsg, Fixture, Function, Levels, ServerMsg, Step, UNIVERSE};
+use discopult_protocol::{ClientMsg, Fixture, Function, Levels, ServerMsg, SoloButton, Step, UNIVERSE, Widget};
 use leptos::callback::{Callable, Callback};
-use leptos::ev::MouseEvent;
+use leptos::ev::{MouseEvent, PointerEvent};
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
@@ -46,6 +46,11 @@ struct Store {
     levels: RwSignal<Levels>,
     /// What the server sends out (faders + playing functions), for the output bars.
     output: RwSignal<Vec<u8>>,
+    /// Grand master 0-255 and blackout, shared by all desks.
+    master: RwSignal<u8>,
+    blackout: RwSignal<bool>,
+    /// The Show panel.
+    panel: RwSignal<Vec<Widget>>,
 }
 
 // shortcut: no auto-reconnect, the status shows "offline" and the user reloads; add backoff reconnect later
@@ -63,13 +68,19 @@ fn connect(store: Store, online: RwSignal<bool>) {
             }
         };
         match serde_json::from_str(&text) {
-            Ok(ServerMsg::Full { values, output, fixtures, functions, levels }) => {
+            Ok(ServerMsg::Full { values, output, fixtures, functions, levels, master, blackout, panel }) => {
                 set_all(values);
                 store.output.set(output);
                 store.fixtures.set(fixtures);
                 store.functions.set(functions);
                 store.levels.set(levels);
+                store.master.set(master);
+                store.blackout.set(blackout);
+                store.panel.set(panel);
             }
+            Ok(ServerMsg::Master { level }) => store.master.set(level),
+            Ok(ServerMsg::Blackout { on }) => store.blackout.set(on),
+            Ok(ServerMsg::Panel { widgets }) => store.panel.set(widgets),
             Ok(ServerMsg::Ch { ch, v }) => {
                 if let Some(sig) = store.chans.get(usize::from(ch)) {
                     sig.set(v);
@@ -179,6 +190,9 @@ fn App() -> impl IntoView {
         functions: RwSignal::new(Vec::new()),
         levels: RwSignal::new(Levels::new()),
         output: RwSignal::new(vec![0; UNIVERSE]),
+        master: RwSignal::new(255),
+        blackout: RwSignal::new(false),
+        panel: RwSignal::new(Vec::new()),
     };
     let online = RwSignal::new(false);
     let mode = RwSignal::new(Mode::Program);
@@ -187,6 +201,7 @@ fn App() -> impl IntoView {
     connect(store.clone(), online);
 
     let output = store.output;
+    let (master, blackout) = (store.master, store.blackout);
 
     let mode_button = move |m: Mode, label: &'static str| {
         view! {
@@ -221,6 +236,32 @@ fn App() -> impl IntoView {
             <h1>"discopult"</h1>
             <nav>{mode_button(Mode::Program, "Program")} {mode_button(Mode::Show, "Show")}</nav>
             <span class="spacer"></span>
+            <div class="master">
+                "Master"
+                <Fader
+                    value=master
+                    on_change=Callback::new(move |v| {
+                        master.set(v);
+                        send(&ClientMsg::Master { level: v });
+                    })
+                    label="Master".to_string()
+                    title="Grand master: scales the whole output"
+                    horizontal=true
+                />
+            </div>
+            <button
+                class="btn blackout"
+                class:active=move || blackout.get()
+                title="Output dark; press again for the same look"
+                aria-pressed=move || blackout.get().to_string()
+                on:click=move |_| {
+                    let on = !blackout.get_untracked();
+                    blackout.set(on);
+                    send(&ClientMsg::Blackout { on });
+                }
+            >
+                "Blackout"
+            </button>
             <button class="btn" title="All faders to 0" on:click=move |_| send(&ClientMsg::Clear)>
                 "Clear"
             </button>
@@ -261,12 +302,7 @@ fn App() -> impl IntoView {
                     .into_any()
             }
             Mode::Show => {
-                view! {
-                    <main class="show">
-                        <p class="hint">"The virtual console will live here."</p>
-                    </main>
-                }
-                    .into_any()
+                view! { <Show store=store.clone() /> }.into_any()
             }
         }}
     }
@@ -907,6 +943,482 @@ fn FunctionStrip(function: Function, levels: RwSignal<Levels>, edit: RwSignal<Op
             // label = name for the accessible names; the strip shows the name on top instead of under the fader
             <Fader value=level on_change=on_change label=name.clone() title=details.clone() />
         </div>
+    }
+}
+
+/// Play `function` at `level`, here and on the server.
+fn set_level(levels: RwSignal<Levels>, function: &str, level: u8) {
+    levels.update(|l| {
+        l.insert(function.to_owned(), level);
+    });
+    send(&ClientMsg::FunctionLevel { name: function.to_owned(), level });
+}
+
+/// Change widget `i` of the panel, here and on the server (which saves it).
+fn edit_widget(panel: RwSignal<Vec<Widget>>, i: usize, f: impl FnOnce(&mut Vec<Widget>, usize)) {
+    panel.update(|p| f(p, i));
+    send(&ClientMsg::PanelSet { widgets: panel.get_untracked() });
+}
+
+/// What a widget shows: its label, or the function's name when it has none.
+fn shown(label: &str, function: &str) -> String {
+    if label.trim().is_empty() { function.to_owned() } else { label.to_owned() }
+}
+
+/// `--c: <color>` for a widget's colour; empty keeps the stylesheet's default.
+fn color_style(color: &str) -> String {
+    if color.is_empty() { String::new() } else { format!("--c: {color}") }
+}
+
+const DEFAULT_COLOR: &str = "#f5a623";
+
+/// A change to one widget, applied by the panel editor.
+type WidgetChange = Box<dyn FnOnce(&mut Widget)>;
+
+/// Show mode: a panel of buttons, faders and solo groups to play functions live.
+/// "Edit panel" turns every widget into its settings; edits are saved right away.
+#[component]
+fn Show(store: Store) -> impl IntoView {
+    let Store { functions, levels, panel, .. } = store;
+    let editing = RwSignal::new(false);
+    let first = move || functions.with_untracked(|f| f.first().map(|f| f.name().to_owned()).unwrap_or_default());
+    let add = move |w: Widget| edit_widget(panel, 0, |p, _| p.push(w));
+
+    view! {
+        <main class="show">
+            <div class="show-bar">
+                <button class="btn" class:primary=move || editing.get() on:click=move |_| editing.update(|e| *e = !*e)>
+                    {move || if editing.get() { "Done" } else { "Edit panel" }}
+                </button>
+                {move || {
+                    editing
+                        .get()
+                        .then(|| {
+                            view! {
+                                <button
+                                    class="btn"
+                                    on:click=move |_| add(Widget::Button {
+                                        label: String::new(),
+                                        function: first(),
+                                        flash: false,
+                                        color: DEFAULT_COLOR.into(),
+                                    })
+                                >
+                                    "+ Button"
+                                </button>
+                                <button
+                                    class="btn"
+                                    on:click=move |_| add(Widget::Fader { label: String::new(), function: first() })
+                                >
+                                    "+ Fader"
+                                </button>
+                                <button
+                                    class="btn"
+                                    on:click=move |_| add(Widget::Solo { label: String::new(), buttons: Vec::new() })
+                                >
+                                    "+ Solo group"
+                                </button>
+                            }
+                        })
+                }}
+            </div>
+            <div class="panel">
+                {move || {
+                    let editing = editing.get();
+                    panel
+                        .get()
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, widget)| {
+                            if editing {
+                                view! { <WidgetEditor i=i widget=widget panel=panel functions=functions /> }.into_any()
+                            } else {
+                                view! { <WidgetView widget=widget levels=levels functions=functions /> }.into_any()
+                            }
+                        })
+                        .collect_view()
+                }}
+            </div>
+            {move || {
+                panel
+                    .with(Vec::is_empty)
+                    .then(|| view! { <p class="hint">"The panel is empty: \"Edit panel\" adds buttons and faders."</p> })
+            }}
+        </main>
+    }
+}
+
+/// A widget to play with.
+#[component]
+fn WidgetView(widget: Widget, levels: RwSignal<Levels>, functions: RwSignal<Vec<Function>>) -> impl IntoView {
+    match widget {
+        Widget::Button { label, function, flash, color } => {
+            view! { <PlayButton label=label function=function flash=flash color=color levels=levels functions=functions /> }
+                .into_any()
+        }
+        Widget::Fader { label, function } => {
+            let name = shown(&label, &function);
+            let level = {
+                let function = function.clone();
+                Signal::derive(move || levels.with(|l| l.get(&function).copied().unwrap_or(0)))
+            };
+            let on_change = {
+                let function = function.clone();
+                Callback::new(move |v| set_level(levels, &function, v))
+            };
+            view! {
+                <div class="widget fader-widget">
+                    <span class="widget-label">{name.clone()}</span>
+                    <Fader value=level on_change=on_change label=name title=function />
+                </div>
+            }
+                .into_any()
+        }
+        Widget::Solo { label, buttons } => {
+            let group: Vec<String> = buttons.iter().map(|b| b.function.clone()).collect();
+            view! {
+                <div class="widget solo">
+                    <span class="widget-label">{label}</span>
+                    <div class="solo-buttons">
+                        {buttons
+                            .into_iter()
+                            .map(|b| {
+                                view! {
+                                    <PlayButton
+                                        label=b.label
+                                        function=b.function
+                                        flash=false
+                                        color=b.color
+                                        levels=levels
+                                        functions=functions
+                                        solo=group.clone()
+                                    />
+                                }
+                            })
+                            .collect_view()}
+                        {group.is_empty().then(|| view! { <p class="hint">"No buttons yet."</p> })}
+                    </div>
+                </div>
+            }
+                .into_any()
+        }
+    }
+}
+
+/// Plays `function` at full: tap on and off, or with `flash` only while pressed. Lit while the function plays,
+/// whoever started it. `solo`: the functions of its group, which it turns off when it turns on.
+#[component]
+fn PlayButton(
+    label: String,
+    function: String,
+    flash: bool,
+    color: String,
+    levels: RwSignal<Levels>,
+    functions: RwSignal<Vec<Function>>,
+    #[prop(optional)] solo: Vec<String>,
+) -> impl IntoView {
+    let on = {
+        let function = function.clone();
+        Memo::new(move |_| levels.with(|l| l.get(&function).is_some_and(|&v| v > 0)))
+    };
+    let exists = {
+        let function = function.clone();
+        Memo::new(move |_| functions.with(|f| f.iter().any(|x| x.name() == function)))
+    };
+    let toggle = {
+        let function = function.clone();
+        move |_: MouseEvent| {
+            if flash {
+                return;
+            }
+            if on.get_untracked() {
+                return set_level(levels, &function, 0);
+            }
+            for other in solo.iter().filter(|o| **o != function) {
+                if levels.with_untracked(|l| l.get(other).is_some_and(|&v| v > 0)) {
+                    set_level(levels, other, 0);
+                }
+            }
+            set_level(levels, &function, 255);
+        }
+    };
+    // flash: pointer events cover mouse, pen and touch; leaving or a cancelled touch also lets go
+    let press = {
+        let function = function.clone();
+        move |_: PointerEvent| {
+            if flash {
+                set_level(levels, &function, 255);
+            }
+        }
+    };
+    let release = {
+        let function = function.clone();
+        move |_: PointerEvent| {
+            if flash && on.get_untracked() {
+                set_level(levels, &function, 0);
+            }
+        }
+    };
+    let title = if function.is_empty() { "No function".to_owned() } else { format!("Plays '{function}'") };
+    view! {
+        <button
+            class="widget play"
+            class:on=move || on.get()
+            class:flash=flash
+            style=color_style(&color)
+            title=move || if exists.get() { title.clone() } else { format!("{title}, which doesn't exist") }
+            aria-pressed=move || on.get().to_string()
+            disabled=move || !exists.get()
+            on:click=toggle
+            on:pointerdown=press
+            on:pointerup=release.clone()
+            on:pointerleave=release.clone()
+            on:pointercancel=release
+            // a long press on a tablet would open the context menu instead of flashing
+            on:contextmenu=move |e| {
+                if flash {
+                    e.prevent_default();
+                }
+            }
+        >
+            {shown(&label, &function)}
+            {flash.then(|| view! { <small>"flash"</small> })}
+        </button>
+    }
+}
+
+/// Function picker for the panel editor; a function that is gone stays shown as missing.
+#[component]
+fn FunctionSelect(functions: RwSignal<Vec<Function>>, current: String, on_change: Callback<String>) -> impl IntoView {
+    view! {
+        <select aria-label="Function" on:change=move |ev| on_change.run(event_target_value(&ev))>
+            {move || {
+                let names: Vec<String> = functions.with(|f| f.iter().map(|f| f.name().to_owned()).collect());
+                let placeholder = (!names.contains(&current))
+                    .then(|| {
+                        let text = if current.is_empty() { "Pick a function".to_owned() } else { format!("{current} (missing)") };
+                        view! {
+                            <option value=current.clone() selected=true disabled=true>
+                                {text}
+                            </option>
+                        }
+                    });
+                let options = names
+                    .into_iter()
+                    .map(|n| {
+                        let (selected, value) = (n == current, n.clone());
+                        view! {
+                            <option value=value selected=selected>
+                                {n}
+                            </option>
+                        }
+                    })
+                    .collect_view();
+                (placeholder, options)
+            }}
+        </select>
+    }
+}
+
+/// A widget's settings while editing the panel: move, remove, label, function and the type's own options.
+#[component]
+fn WidgetEditor(i: usize, widget: Widget, panel: RwSignal<Vec<Widget>>, functions: RwSignal<Vec<Function>>) -> impl IntoView {
+    let change = move |f: WidgetChange| {
+        edit_widget(panel, i, |p, i| {
+            if let Some(w) = p.get_mut(i) {
+                f(w);
+            }
+        })
+    };
+    let last = move || panel.with(|p| i + 1 >= p.len());
+    let (kind, label) = match &widget {
+        Widget::Button { label, .. } => ("Button", label.clone()),
+        Widget::Fader { label, .. } => ("Fader", label.clone()),
+        Widget::Solo { label, .. } => ("Solo group", label.clone()),
+    };
+    let set_label = move |v: String| {
+        change(Box::new(move |w| match w {
+            Widget::Button { label, .. } | Widget::Fader { label, .. } | Widget::Solo { label, .. } => *label = v,
+        }))
+    };
+    let set_function = Callback::new(move |v: String| {
+        change(Box::new(move |w| {
+            if let Widget::Button { function, .. } | Widget::Fader { function, .. } = w {
+                *function = v;
+            }
+        }))
+    });
+
+    let body = match widget {
+        Widget::Button { function, flash, color, .. } => view! {
+            <FunctionSelect functions=functions current=function on_change=set_function />
+            <div class="widget-options">
+                <label>
+                    <input
+                        type="checkbox"
+                        prop:checked=flash
+                        on:change=move |ev| {
+                            let on = event_target::<HtmlInputElement>(&ev).checked();
+                            change(Box::new(move |w| {
+                                if let Widget::Button { flash, .. } = w {
+                                    *flash = on;
+                                }
+                            }))
+                        }
+                    />
+                    "Flash (only while held)"
+                </label>
+                <input
+                    type="color"
+                    aria-label="Colour"
+                    value=if color.is_empty() { DEFAULT_COLOR.to_owned() } else { color }
+                    on:change=move |ev| {
+                        let v = event_target_value(&ev);
+                        change(Box::new(move |w| {
+                            if let Widget::Button { color, .. } = w {
+                                *color = v;
+                            }
+                        }))
+                    }
+                />
+            </div>
+        }
+            .into_any(),
+        Widget::Fader { function, .. } => {
+            view! { <FunctionSelect functions=functions current=function on_change=set_function /> }.into_any()
+        }
+        Widget::Solo { buttons, .. } => {
+            view! { <SoloEditor buttons=buttons change=Callback::new(move |f| change(f)) functions=functions /> }
+                .into_any()
+        }
+    };
+
+    view! {
+        <div class="widget widget-edit" class:solo=kind == "Solo group" class:fader-widget=kind == "Fader">
+            <div class="widget-tools">
+                <span class="kind">{kind}</span>
+                <span class="spacer"></span>
+                <button
+                    class="link"
+                    title="Move left"
+                    aria-label="Move left"
+                    disabled=i == 0
+                    on:click=move |_| edit_widget(panel, i, |p, i| p.swap(i - 1, i))
+                >
+                    "←"
+                </button>
+                <button
+                    class="link"
+                    title="Move right"
+                    aria-label="Move right"
+                    disabled=last
+                    on:click=move |_| edit_widget(panel, i, |p, i| p.swap(i, i + 1))
+                >
+                    "→"
+                </button>
+                <button
+                    class="link danger"
+                    title="Remove"
+                    aria-label="Remove"
+                    on:click=move |_| edit_widget(panel, i, |p, i| {
+                        p.remove(i);
+                    })
+                >
+                    "✕"
+                </button>
+            </div>
+            <input
+                type="text"
+                placeholder=if kind == "Solo group" { "Label" } else { "Label (function name if empty)" }
+                aria-label="Label"
+                value=label
+                on:change=move |ev| set_label(event_target_value(&ev))
+            />
+            {body}
+        </div>
+    }
+}
+
+/// The buttons of a solo group while editing: label, function, colour, remove; add at the end.
+#[component]
+fn SoloEditor(
+    buttons: Vec<SoloButton>,
+    change: Callback<WidgetChange>,
+    functions: RwSignal<Vec<Function>>,
+) -> impl IntoView {
+    let edit = move |j: usize, f: Box<dyn FnOnce(&mut SoloButton)>| {
+        change.run(Box::new(move |w| {
+            if let Widget::Solo { buttons, .. } = w
+                && let Some(b) = buttons.get_mut(j)
+            {
+                f(b);
+            }
+        }))
+    };
+    let add = move |_: MouseEvent| {
+        let function = functions.with_untracked(|f| f.first().map(|f| f.name().to_owned()).unwrap_or_default());
+        change.run(Box::new(move |w| {
+            if let Widget::Solo { buttons, .. } = w {
+                buttons.push(SoloButton { label: String::new(), function, color: DEFAULT_COLOR.into() });
+            }
+        }))
+    };
+    let rows = buttons
+        .into_iter()
+        .enumerate()
+        .map(|(j, b)| {
+            view! {
+                <div class="solo-edit-row">
+                    <input
+                        type="text"
+                        placeholder="Label"
+                        aria-label=format!("Button {}: label", j + 1)
+                        value=b.label
+                        on:change=move |ev| {
+                            let v = event_target_value(&ev);
+                            edit(j, Box::new(move |b| b.label = v))
+                        }
+                    />
+                    <FunctionSelect
+                        functions=functions
+                        current=b.function
+                        on_change=Callback::new(move |v| edit(j, Box::new(move |b| b.function = v)))
+                    />
+                    <input
+                        type="color"
+                        aria-label=format!("Button {}: colour", j + 1)
+                        value=if b.color.is_empty() { DEFAULT_COLOR.to_owned() } else { b.color }
+                        on:change=move |ev| {
+                            let v = event_target_value(&ev);
+                            edit(j, Box::new(move |b| b.color = v))
+                        }
+                    />
+                    <button
+                        class="link danger"
+                        title="Remove"
+                        aria-label=format!("Button {}: remove", j + 1)
+                        on:click=move |_| {
+                            change
+                                .run(
+                                    Box::new(move |w| {
+                                        if let Widget::Solo { buttons, .. } = w {
+                                            buttons.remove(j);
+                                        }
+                                    }),
+                                )
+                        }
+                    >
+                        "✕"
+                    </button>
+                </div>
+            }
+        })
+        .collect_view();
+    view! {
+        {rows}
+        <button class="link" on:click=add>
+            "+ button"
+        </button>
     }
 }
 

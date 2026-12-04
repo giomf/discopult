@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use discopult_protocol::{Fixture, Function, Levels, SceneValues, ServerMsg, Step, UNIVERSE};
+use discopult_protocol::{Fixture, Function, Levels, SceneValues, ServerMsg, Step, UNIVERSE, Widget};
 
 pub struct Live {
     pub fixtures: Vec<Fixture>,
@@ -16,6 +16,12 @@ pub struct Live {
     before_edit: Option<[u8; UNIVERSE]>,
     /// When each playing function went up from level 0; chasers run from there.
     started: HashMap<String, Instant>,
+    /// Grand master, scales the whole output; 255 = full. Live only, like levels.
+    pub master: u8,
+    /// Output dark while on.
+    pub blackout: bool,
+    /// The Show panel; saved with the functions.
+    pub panel: Vec<Widget>,
 }
 
 /// DMX channels (0-based) and values of scene values in the given patch,
@@ -38,6 +44,11 @@ pub fn resolve(values: &SceneValues, fixtures: &[Fixture]) -> (Vec<(usize, u8)>,
     (out, missing)
 }
 
+/// `v` at `level` (255 = unchanged), rounded.
+fn scale(v: u8, level: u8) -> u8 {
+    ((u16::from(v) * u16::from(level) + 127) / 255) as u8
+}
+
 /// Output = faders, raised by every layer's values scaled by its level (HTP: highest wins).
 pub fn merge<'a>(faders: &[u8], layers: impl IntoIterator<Item = (&'a [(usize, u8)], u8)>) -> [u8; UNIVERSE] {
     let mut out = [0; UNIVERSE];
@@ -49,9 +60,7 @@ pub fn merge<'a>(faders: &[u8], layers: impl IntoIterator<Item = (&'a [(usize, u
         }
         for &(ch, v) in values {
             if let Some(o) = out.get_mut(ch) {
-                // rounded v * level / 255
-                let scaled = ((u16::from(v) * u16::from(level) + 127) / 255) as u8;
-                *o = (*o).max(scaled);
+                *o = (*o).max(scale(v, level));
             }
         }
     }
@@ -112,7 +121,18 @@ pub fn check_steps(steps: &[Step]) -> Result<(), String> {
 
 impl Live {
     pub fn new(fixtures: Vec<Fixture>, functions: Vec<Function>) -> Self {
-        let mut live = Self { fixtures, faders: [0; UNIVERSE], functions, levels: Levels::new(), layers: Vec::new(), before_edit: None, started: HashMap::new() };
+        let mut live = Self {
+            fixtures,
+            faders: [0; UNIVERSE],
+            functions,
+            levels: Levels::new(),
+            layers: Vec::new(),
+            before_edit: None,
+            started: HashMap::new(),
+            master: 255,
+            blackout: false,
+            panel: Vec::new(),
+        };
         live.relayer();
         live
     }
@@ -158,7 +178,13 @@ impl Live {
                 }
             }
         }
-        merge(&self.faders, layers)
+        let mut out = merge(&self.faders, layers);
+        // shortcut: scales every channel, strobe and mode channels too; scale only intensity once fixtures mark it
+        let master = if self.blackout { 0 } else { self.master };
+        if master < 255 {
+            out.iter_mut().for_each(|v| *v = scale(*v, master));
+        }
+        out
     }
 
     /// False if `ch` is out of range.
@@ -281,6 +307,9 @@ impl Live {
             fixtures: self.fixtures.clone(),
             functions: self.functions.clone(),
             levels: self.levels.clone(),
+            master: self.master,
+            blackout: self.blackout,
+            panel: self.panel.clone(),
         }
     }
 
@@ -444,5 +473,24 @@ mod tests {
 
         assert!(live.delete("red")); // a step whose scene is gone is skipped
         assert_eq!(&at(&live, 0.5)[..4], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn master_scales_and_blackout_darkens_everything() {
+        let mut live = live();
+        live.set(0, 200); // fader
+        live.set(1, 255);
+        live.record("red", &["A".into()]).unwrap();
+        live.clear();
+        live.set_level("red", 255); // function
+        live.set(2, 100);
+
+        live.master = 128;
+        assert_eq!(&live.output()[..3], &[100, 128, 50]); // faders and functions alike
+        live.blackout = true;
+        assert_eq!(live.output(), [0; UNIVERSE]);
+        live.blackout = false; // the same look comes back
+        assert_eq!(&live.output()[..3], &[100, 128, 50]);
+        assert_eq!(live.faders[2], 100); // neither touched the faders
     }
 }

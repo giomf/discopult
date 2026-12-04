@@ -6,8 +6,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
-use discopult_protocol::{Fixture, Function, UNIVERSE};
-use serde::Deserialize;
+use discopult_protocol::{Fixture, Function, UNIVERSE, Widget};
+use serde::{Deserialize, Serialize};
 
 /// One fixture model, e.g. fixtures/marslite-led-8ch.toml.
 #[derive(Debug, Deserialize)]
@@ -24,6 +24,9 @@ struct Project {
     patch: Vec<PatchEntry>,
     #[serde(default)]
     function: Vec<Function>,
+    /// The Show panel, in grid order.
+    #[serde(default)]
+    widget: Vec<Widget>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -41,6 +44,7 @@ pub struct Loaded {
     /// Sorted by address.
     pub fixtures: Vec<Fixture>,
     pub functions: Vec<Function>,
+    pub panel: Vec<Widget>,
 }
 
 /// `*.toml` files in `dir` as (name without .toml, path), sorted by name.
@@ -85,7 +89,7 @@ pub fn load(data: &Path, name: Option<&str>) -> anyhow::Result<Loaded> {
     let functions = project.function;
     let fixtures = resolve_patch(&defs, project.patch).with_context(|| path.display().to_string())?;
     check_functions(&functions, &fixtures).with_context(|| path.display().to_string())?;
-    Ok(Loaded { name: name.clone(), path: path.clone(), fixtures, functions })
+    Ok(Loaded { name: name.clone(), path: path.clone(), fixtures, functions, panel: project.widget })
 }
 
 /// Turn patch entries into fixtures and check they fit in the universe without overlapping.
@@ -164,9 +168,9 @@ fn check_functions(functions: &[Function], fixtures: &[Fixture]) -> anyhow::Resu
     Ok(())
 }
 
-/// Replace the `[[function]]` entries of the project file, keeping everything else as written.
+/// Replace the `[[function]]` and `[[widget]]` entries of the project file, keeping everything else as written.
 /// Scene values are written in patch order, one inline table per fixture.
-pub fn save_functions(path: &Path, functions: &[Function], fixtures: &[Fixture]) -> anyhow::Result<()> {
+pub fn save(path: &Path, functions: &[Function], panel: &[Widget], fixtures: &[Fixture]) -> anyhow::Result<()> {
     use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
 
     let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
@@ -201,10 +205,24 @@ pub fn save_functions(path: &Path, functions: &[Function], fixtures: &[Fixture])
     } else {
         doc.insert("function", Item::ArrayOfTables(list));
     }
+    // widgets go last, as serde writes them, so reading and writing can't drift apart; appended as text because
+    // tables moved over from another document keep their old positions and would land between the patch entries
+    doc.remove("widget");
+    let mut text = doc.to_string();
+    if !panel.is_empty() {
+        #[derive(Serialize)]
+        struct Panel<'a> {
+            widget: &'a [Widget],
+        }
+        if !text.ends_with("\n\n") {
+            text.push_str(if text.ends_with('\n') { "\n" } else { "\n\n" });
+        }
+        text.push_str(&toml::to_string(&Panel { widget: panel })?);
+    }
 
     // temp file + rename: a power cut leaves either the old or the new file, never half of one
     let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, doc.to_string()).with_context(|| format!("write {}", tmp.display()))?;
+    std::fs::write(&tmp, text).with_context(|| format!("write {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))?;
     Ok(())
 }
@@ -303,7 +321,15 @@ mod tests {
         let step = discopult_protocol::Step { scene: "Red wash".into(), fade_in: 0.1, hold: 1.0, fade_out: 0.0 };
         let chaser = Function::Chaser { name: "Chase".into(), steps: vec![step] };
         let functions = [scene, chaser];
-        save_functions(&path, &functions, &fixtures).unwrap();
+        let panel = [
+            Widget::Button { label: String::new(), function: "Red wash".into(), flash: true, color: "#ff0000".into() },
+            Widget::Fader { label: "Wash".into(), function: "Red wash".into() },
+            Widget::Solo {
+                label: "Looks".into(),
+                buttons: vec![discopult_protocol::SoloButton { label: "A".into(), function: "Chase".into(), color: String::new() }],
+            },
+        ];
+        save(&path, &functions, &panel, &fixtures).unwrap();
 
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.starts_with(patch_text), "patch part changed:\n{text}");
@@ -312,8 +338,12 @@ mod tests {
         let project: Project = parse(&path).unwrap();
         assert!(text.contains("[[function.steps]]\nscene = \"Red wash\"\nfade_in = 0.1\nhold = 1.0\nfade_out = 0.0"), "unexpected chaser format:\n{text}");
         assert_eq!(project.function, functions);
+        assert_eq!(project.widget, panel);
+        assert!(text.find("[[function]]") < text.find("[[widget]]"), "widgets must come last:\n{text}");
+        save(&path, &functions, &panel, &fixtures).unwrap(); // saving what was loaded changes nothing
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
 
-        save_functions(&path, &[], &fixtures).unwrap();
+        save(&path, &[], &[], &fixtures).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap().trim_end(), patch_text.trim_end());
         std::fs::remove_dir_all(&dir).unwrap();
     }
