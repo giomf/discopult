@@ -1,30 +1,36 @@
+mod live;
 mod output;
 mod project;
 mod uart;
 mod ws;
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::http::{StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use discopult_protocol::{Fixture, ServerMsg, UNIVERSE};
+use discopult_protocol::ServerMsg;
 use tokio::sync::broadcast;
+
+use crate::live::Live;
 
 /// Shared by the web side and the output thread. The server owns all state.
 pub struct AppState {
-    pub universe: Mutex<[u8; UNIVERSE]>,
-    /// The project's patch; fixed while running.
-    pub fixtures: Vec<Fixture>,
-    /// (sending client id, message); each client skips its own messages.
-    pub tx: broadcast::Sender<(u64, ServerMsg)>,
+    pub live: Mutex<Live>,
+    /// Project file the functions are saved to.
+    pub project_path: PathBuf,
+    /// Serialises saves so an older snapshot never overwrites a newer one.
+    pub save_lock: Mutex<()>,
+    /// (sending client id, message): that client skips it; None goes to everyone.
+    pub tx: broadcast::Sender<(Option<u64>, ServerMsg)>,
 }
 
 impl AppState {
-    pub fn new(fixtures: Vec<Fixture>) -> Self {
-        Self { universe: Mutex::new([0; UNIVERSE]), fixtures, tx: broadcast::channel(1024).0 }
+    pub fn new(live: Live, project_path: PathBuf) -> Self {
+        Self { live: Mutex::new(live), project_path, save_lock: Mutex::new(()), tx: broadcast::channel(1024).0 }
     }
 }
 
@@ -46,12 +52,19 @@ async fn main() -> anyhow::Result<()> {
     };
     log::info!("DMX output: {port}");
 
-    let data = std::path::PathBuf::from(std::env::var_os("DISCOPULT_DATA").unwrap_or_else(|| ".".into()));
-    let (project, fixtures) = project::load(&data, std::env::var("DISCOPULT_PROJECT").ok().as_deref())?;
-    log::info!("project '{project}' from {}: {} fixtures", data.display(), fixtures.len());
+    let data = PathBuf::from(std::env::var_os("DISCOPULT_DATA").unwrap_or_else(|| ".".into()));
+    let project = project::load(&data, std::env::var("DISCOPULT_PROJECT").ok().as_deref())?;
+    log::info!(
+        "project '{}' from {}: {} fixtures, {} functions",
+        project.name,
+        project.path.display(),
+        project.fixtures.len(),
+        project.functions.len()
+    );
 
-    let state = Arc::new(AppState::new(fixtures));
+    let state = Arc::new(AppState::new(Live::new(project.fixtures, project.functions), project.path));
     output::spawn(port, state.clone());
+    tokio::spawn(ws::output_feed(state.clone()));
 
     let app = Router::new()
         .route("/ws", get(ws::handler))

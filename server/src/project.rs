@@ -1,11 +1,12 @@
 //! Fixture files (<data>/fixtures/*.toml) and projects (<data>/projects/*.toml), read at startup.
-//! A project patches fixtures to DMX addresses; everything is checked before the server starts.
+//! A project patches fixtures to DMX addresses and holds the functions; the patch is checked before
+//! the server starts, functions are written back by the server (only the `[[function]]` part is touched).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
-use discopult_protocol::{Fixture, UNIVERSE};
+use discopult_protocol::{Fixture, Function, UNIVERSE};
 use serde::Deserialize;
 
 /// One fixture model, e.g. fixtures/marslite-led-8ch.toml.
@@ -21,6 +22,8 @@ struct FixtureDef {
 struct Project {
     #[serde(default)]
     patch: Vec<PatchEntry>,
+    #[serde(default)]
+    function: Vec<Function>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -30,6 +33,14 @@ struct PatchEntry {
     /// File name in fixtures/ without .toml.
     fixture: String,
     address: u16,
+}
+
+pub struct Loaded {
+    pub name: String,
+    pub path: PathBuf,
+    /// Sorted by address.
+    pub fixtures: Vec<Fixture>,
+    pub functions: Vec<Function>,
 }
 
 /// `*.toml` files in `dir` as (name without .toml, path), sorted by name.
@@ -53,8 +64,7 @@ fn parse<T: serde::de::DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
 }
 
 /// Load the named project from `data`, or the only one if `name` is None.
-/// Returns the project name and its fixtures sorted by address.
-pub fn load(data: &Path, name: Option<&str>) -> anyhow::Result<(String, Vec<Fixture>)> {
+pub fn load(data: &Path, name: Option<&str>) -> anyhow::Result<Loaded> {
     let projects = toml_files(&data.join("projects"))?;
     let names: Vec<&str> = projects.iter().map(|(n, _)| n.as_str()).collect();
     let (name, path) = match (name, projects.as_slice()) {
@@ -72,15 +82,17 @@ pub fn load(data: &Path, name: Option<&str>) -> anyhow::Result<(String, Vec<Fixt
         defs.insert(id, parse::<FixtureDef>(&path)?);
     }
 
-    let fixtures = resolve(&defs, project).with_context(|| path.display().to_string())?;
-    Ok((name.clone(), fixtures))
+    let functions = project.function;
+    let fixtures = resolve_patch(&defs, project.patch).with_context(|| path.display().to_string())?;
+    check_functions(&functions, &fixtures).with_context(|| path.display().to_string())?;
+    Ok(Loaded { name: name.clone(), path: path.clone(), fixtures, functions })
 }
 
 /// Turn patch entries into fixtures and check they fit in the universe without overlapping.
-fn resolve(defs: &HashMap<String, FixtureDef>, project: Project) -> anyhow::Result<Vec<Fixture>> {
+fn resolve_patch(defs: &HashMap<String, FixtureDef>, patch: Vec<PatchEntry>) -> anyhow::Result<Vec<Fixture>> {
     let mut names = HashSet::new();
     let mut fixtures = Vec::new();
-    for entry in project.patch {
+    for entry in patch {
         let what = format!("patch '{}'", entry.name);
         if !names.insert(entry.name.clone()) {
             bail!("{what}: name used twice");
@@ -90,6 +102,11 @@ fn resolve(defs: &HashMap<String, FixtureDef>, project: Project) -> anyhow::Resu
         };
         if def.channels.is_empty() {
             bail!("{what}: fixture '{}' has no channels", entry.fixture);
+        }
+        // scenes address channels by name
+        let mut seen = HashSet::new();
+        if let Some(dup) = def.channels.iter().find(|c| !seen.insert(*c)) {
+            bail!("{what}: fixture '{}' has channel '{dup}' twice", entry.fixture);
         }
         let last = usize::from(entry.address) + def.channels.len() - 1;
         if entry.address == 0 || last > UNIVERSE {
@@ -114,31 +131,117 @@ fn resolve(defs: &HashMap<String, FixtureDef>, project: Project) -> anyhow::Resu
     Ok(fixtures)
 }
 
+/// Unique non-empty names are required (across all functions, they are referenced by name);
+/// scene entries the patch doesn't have only warn, they stay in the file and work again once
+/// the patch has them.
+fn check_functions(functions: &[Function], fixtures: &[Fixture]) -> anyhow::Result<()> {
+    let mut names = HashSet::new();
+    for function in functions {
+        let name = function.name();
+        if name.trim().is_empty() {
+            bail!("function without a name");
+        }
+        if !names.insert(name) {
+            bail!("function '{name}': name used twice");
+        }
+        match function {
+            Function::Scene { values, .. } => {
+                let (_, missing) = crate::live::resolve(values, fixtures);
+                if !missing.is_empty() {
+                    log::warn!("scene '{name}': not in the patch, skipped: {}", missing.join(", "));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Replace the `[[function]]` entries of the project file, keeping everything else as written.
+/// Scene values are written in patch order, one inline table per fixture.
+pub fn save_functions(path: &Path, functions: &[Function], fixtures: &[Fixture]) -> anyhow::Result<()> {
+    use toml_edit::{ArrayOfTables, DocumentMut, InlineTable, Item, Table, value};
+
+    let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let mut doc: DocumentMut = text.parse().with_context(|| path.display().to_string())?;
+
+    let mut list = ArrayOfTables::new();
+    for function in functions {
+        let mut table = Table::new();
+        table.insert("type", value(serde_type(function)));
+        table.insert("name", value(function.name()));
+        match function {
+            Function::Scene { values: scene, .. } => table.insert("values", Item::Table(scene_table(scene, fixtures))),
+        };
+        list.push(table);
+    }
+    if functions.is_empty() {
+        doc.remove("function");
+    } else {
+        doc.insert("function", Item::ArrayOfTables(list));
+    }
+
+    // temp file + rename: a power cut leaves either the old or the new file, never half of one
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, doc.to_string()).with_context(|| format!("write {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))?;
+    Ok(())
+}
+
+/// The `type` value serde uses for this function, so reading and writing can't drift apart.
+fn serde_type(function: &Function) -> String {
+    let json = serde_json::to_value(function).expect("Function serializes");
+    json["type"].as_str().expect("internally tagged").to_owned()
+}
+
+/// `"LED 1" = { Dimmer = 255, Red = 255 }` lines: fixtures and channels in patch order,
+/// then anything the patch no longer has.
+fn scene_table(scene: &discopult_protocol::SceneValues, fixtures: &[Fixture]) -> toml_edit::Table {
+    use toml_edit::{InlineTable, Table, value};
+
+    let mut order: Vec<&String> = fixtures.iter().map(|f| &f.name).filter(|n| scene.contains_key(*n)).collect();
+    order.extend(scene.keys().filter(|n| !fixtures.iter().any(|f| &f.name == *n)));
+
+    let mut values = Table::new();
+    for fixture_name in order {
+        let channels = &scene[fixture_name];
+        let patched: &[String] = fixtures.iter().find(|f| &f.name == fixture_name).map_or(&[], |f| &f.channels);
+        let mut line = InlineTable::new();
+        for name in patched.iter().filter(|c| channels.contains_key(*c)) {
+            line.insert(name.as_str(), i64::from(channels[name]).into());
+        }
+        for (name, &v) in channels.iter().filter(|(c, _)| !patched.contains(*c)) {
+            line.insert(name.as_str(), i64::from(v).into());
+        }
+        line.fmt();
+        values.insert(fixture_name, value(line));
+    }
+    values
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn defs() -> HashMap<String, FixtureDef> {
-        let def = |n: usize| FixtureDef { name: format!("{n}ch"), channels: vec!["x".into(); n] };
-        HashMap::from([("four".into(), def(4)), ("empty".into(), def(0))])
+        let def = |n: usize| FixtureDef { name: format!("{n}ch"), channels: (0..n).map(|i| format!("c{i}")).collect() };
+        let dup = FixtureDef { name: "dup".into(), channels: vec!["x".into(), "x".into()] };
+        HashMap::from([("four".into(), def(4)), ("empty".into(), def(0)), ("dup".into(), dup)])
     }
 
-    fn project(entries: &[(&str, &str, u16)]) -> Project {
-        Project {
-            patch: entries
-                .iter()
-                .map(|&(name, fixture, address)| PatchEntry { name: name.into(), fixture: fixture.into(), address })
-                .collect(),
-        }
+    fn patch(entries: &[(&str, &str, u16)]) -> Vec<PatchEntry> {
+        entries
+            .iter()
+            .map(|&(name, fixture, address)| PatchEntry { name: name.into(), fixture: fixture.into(), address })
+            .collect()
     }
 
     fn err(entries: &[(&str, &str, u16)]) -> String {
-        format!("{:#}", resolve(&defs(), project(entries)).unwrap_err())
+        format!("{:#}", resolve_patch(&defs(), patch(entries)).unwrap_err())
     }
 
     #[test]
     fn resolves_sorted_by_address() {
-        let fixtures = resolve(&defs(), project(&[("b", "four", 5), ("a", "four", 1), ("end", "four", 509)])).unwrap();
+        let fixtures = resolve_patch(&defs(), patch(&[("b", "four", 5), ("a", "four", 1), ("end", "four", 509)])).unwrap();
         let order: Vec<_> = fixtures.iter().map(|f| (f.name.as_str(), f.address)).collect();
         assert_eq!(order, [("a", 1), ("b", 5), ("end", 509)]);
         assert_eq!(fixtures[0].model, "4ch");
@@ -151,6 +254,7 @@ mod tests {
         assert!(err(&[("a", "four", 0)]).contains("within 1-512"));
         assert!(err(&[("a", "nope", 1)]).contains("unknown fixture"));
         assert!(err(&[("a", "empty", 1)]).contains("no channels"));
+        assert!(err(&[("a", "dup", 1)]).contains("channel 'x' twice"));
         assert!(err(&[("a", "four", 1), ("a", "four", 9)]).contains("twice"));
     }
 
@@ -160,5 +264,31 @@ mod tests {
         for (name, _) in toml_files(&data.join("projects")).unwrap() {
             load(&data, Some(&name)).unwrap();
         }
+    }
+
+    #[test]
+    fn save_keeps_the_patch_and_round_trips_functions() {
+        let dir = std::env::temp_dir().join(format!("discopult-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.toml");
+        let patch_text = "# my comment\n[[patch]]\nname = \"LED 1\"\nfixture = \"four\"\naddress = 1\n";
+        std::fs::write(&path, patch_text).unwrap();
+
+        let fixtures = resolve_patch(&defs(), patch(&[("LED 1", "four", 1)])).unwrap();
+        let mut values = discopult_protocol::SceneValues::new();
+        values.entry("LED 1".into()).or_default().extend([("c2".to_string(), 255), ("c0".to_string(), 9)]);
+        let scene = Function::Scene { name: "Red wash".into(), values };
+        save_functions(&path, std::slice::from_ref(&scene), &fixtures).unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with(patch_text), "patch part changed:\n{text}");
+        assert!(text.contains("type = \"scene\"\nname = \"Red wash\""), "unexpected function format:\n{text}");
+        assert!(text.contains(r#""LED 1" = { c0 = 9, c2 = 255 }"#), "unexpected scene format:\n{text}");
+        let project: Project = parse(&path).unwrap();
+        assert_eq!(project.function, [scene]);
+
+        save_functions(&path, &[], &fixtures).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim_end(), patch_text.trim_end());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

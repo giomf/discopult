@@ -1,31 +1,84 @@
-//! Everything that changes while running: faders, scenes and their levels.
+//! Everything that changes while running: faders, functions and their levels, and the output merge.
 
-use discopult_protocol::{Fixture, Levels, Scene, ServerMsg, UNIVERSE, merge, resolve};
+use discopult_protocol::{Fixture, Function, Levels, SceneValues, ServerMsg, UNIVERSE};
 
 pub struct Live {
     pub fixtures: Vec<Fixture>,
     pub faders: [u8; UNIVERSE],
-    pub scenes: Vec<Scene>,
+    pub functions: Vec<Function>,
     pub levels: Levels,
-    /// `resolve`d DMX values per scene, same order as `scenes`; recomputed when scenes change.
-    resolved: Vec<Vec<(usize, u8)>>,
+    /// DMX values per function, same order as `functions`; recomputed when functions change.
+    /// shortcut: static per function, fine for scenes; sequences will compute theirs per tick
+    layers: Vec<Vec<(usize, u8)>>,
+    /// Faders from before editing started; put back when editing ends.
+    before_edit: Option<[u8; UNIVERSE]>,
+}
+
+/// DMX channels (0-based) and values of scene values in the given patch,
+/// plus the "fixture" or "fixture/channel" entries the patch doesn't have.
+pub fn resolve(values: &SceneValues, fixtures: &[Fixture]) -> (Vec<(usize, u8)>, Vec<String>) {
+    let mut out = Vec::new();
+    let mut missing = Vec::new();
+    for (fixture_name, channels) in values {
+        let Some(fixture) = fixtures.iter().find(|f| &f.name == fixture_name) else {
+            missing.push(fixture_name.clone());
+            continue;
+        };
+        for (channel, &v) in channels {
+            match fixture.channels.iter().position(|c| c == channel) {
+                Some(i) => out.push((usize::from(fixture.address) - 1 + i, v)),
+                None => missing.push(format!("{fixture_name}/{channel}")),
+            }
+        }
+    }
+    (out, missing)
+}
+
+/// Output = faders, raised by every layer's values scaled by its level (HTP: highest wins).
+pub fn merge<'a>(faders: &[u8], layers: impl IntoIterator<Item = (&'a [(usize, u8)], u8)>) -> [u8; UNIVERSE] {
+    let mut out = [0; UNIVERSE];
+    let n = faders.len().min(UNIVERSE);
+    out[..n].copy_from_slice(&faders[..n]);
+    for (values, level) in layers {
+        if level == 0 {
+            continue;
+        }
+        for &(ch, v) in values {
+            if let Some(o) = out.get_mut(ch) {
+                // rounded v * level / 255
+                let scaled = ((u16::from(v) * u16::from(level) + 127) / 255) as u8;
+                *o = (*o).max(scaled);
+            }
+        }
+    }
+    out
 }
 
 impl Live {
-    pub fn new(fixtures: Vec<Fixture>, scenes: Vec<Scene>) -> Self {
-        let mut live = Self { fixtures, faders: [0; UNIVERSE], scenes, levels: Levels::new(), resolved: Vec::new() };
-        live.reresolve();
+    pub fn new(fixtures: Vec<Fixture>, functions: Vec<Function>) -> Self {
+        let mut live = Self { fixtures, faders: [0; UNIVERSE], functions, levels: Levels::new(), layers: Vec::new(), before_edit: None };
+        live.relayer();
         live
     }
 
-    fn reresolve(&mut self) {
-        self.resolved = self.scenes.iter().map(|s| resolve(s, &self.fixtures).0).collect();
+    fn relayer(&mut self) {
+        self.layers = self
+            .functions
+            .iter()
+            .map(|f| match f {
+                Function::Scene { values, .. } => resolve(values, &self.fixtures).0,
+            })
+            .collect();
+    }
+
+    fn level(&self, name: &str) -> u8 {
+        self.levels.get(name).copied().unwrap_or(0)
     }
 
     /// What goes out on the wire right now.
     pub fn output(&self) -> [u8; UNIVERSE] {
-        let levels = self.scenes.iter().map(|s| self.levels.get(&s.name).copied().unwrap_or(0));
-        merge(&self.faders, self.resolved.iter().map(Vec::as_slice).zip(levels))
+        let levels = self.functions.iter().map(|f| self.level(f.name()));
+        merge(&self.faders, self.layers.iter().map(Vec::as_slice).zip(levels))
     }
 
     /// False if `ch` is out of range.
@@ -50,35 +103,64 @@ impl Live {
         if name.is_empty() {
             return Err("scene name is empty".into());
         }
-        let mut scene = Scene { name: name.to_owned(), values: Default::default() };
+        let mut values = SceneValues::new();
         for fixture in self.fixtures.iter().filter(|f| fixtures.contains(&f.name)) {
             let first = usize::from(fixture.address) - 1;
             let channels = fixture.channels.iter().cloned().zip(self.faders[first..].iter().copied());
-            scene.values.insert(fixture.name.clone(), channels.collect());
+            values.insert(fixture.name.clone(), channels.collect());
         }
-        if scene.values.is_empty() {
+        if values.is_empty() {
             return Err(format!("scene '{name}': none of the fixtures {fixtures:?} is patched"));
         }
-        match self.scenes.iter_mut().find(|s| s.name == name) {
+        let scene = Function::Scene { name: name.to_owned(), values };
+        // shortcut: overwrites whatever has that name; once sequences exist, refuse to overwrite a non-scene
+        match self.functions.iter_mut().find(|f| f.name() == name) {
             Some(existing) => *existing = scene,
-            None => self.scenes.push(scene),
+            None => self.functions.push(scene),
         }
-        self.reresolve();
+        self.relayer();
         Ok(())
     }
 
-    /// False if there is no such scene.
-    pub fn delete(&mut self, name: &str) -> bool {
-        let before = self.scenes.len();
-        self.scenes.retain(|s| s.name != name);
-        self.levels.remove(name);
-        self.reresolve();
-        self.scenes.len() != before
+    /// Start editing: remember the faders for `edit_end`, then put the function's values on them (nothing for a
+    /// new function, `None`); other faders stay. False if there is no such function. Starting again keeps the
+    /// first remembered faders.
+    pub fn edit_start(&mut self, name: Option<&str>) -> bool {
+        let i = match name.map(|n| self.functions.iter().position(|f| f.name() == n)) {
+            Some(None) => return false,
+            found => found.flatten(),
+        };
+        self.before_edit.get_or_insert(self.faders);
+        let Some(i) = i else { return true };
+        for &(ch, v) in &self.layers[i] {
+            self.faders[ch] = v; // in range: the patch was checked at startup
+        }
+        true
     }
 
-    /// False if there is no such scene.
+    /// Faders back to before editing started. False if nothing was being edited.
+    pub fn edit_end(&mut self) -> bool {
+        match self.before_edit.take() {
+            Some(faders) => {
+                self.faders = faders;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// False if there is no such function.
+    pub fn delete(&mut self, name: &str) -> bool {
+        let before = self.functions.len();
+        self.functions.retain(|f| f.name() != name);
+        self.levels.remove(name);
+        self.relayer();
+        self.functions.len() != before
+    }
+
+    /// False if there is no such function.
     pub fn set_level(&mut self, name: &str, level: u8) -> bool {
-        if !self.scenes.iter().any(|s| s.name == name) {
+        if !self.functions.iter().any(|f| f.name() == name) {
             return false;
         }
         self.levels.insert(name.to_owned(), level);
@@ -88,14 +170,15 @@ impl Live {
     pub fn full(&self) -> ServerMsg {
         ServerMsg::Full {
             values: self.faders.to_vec(),
+            output: self.output().to_vec(),
             fixtures: self.fixtures.clone(),
-            scenes: self.scenes.clone(),
+            functions: self.functions.clone(),
             levels: self.levels.clone(),
         }
     }
 
-    pub fn scenes_msg(&self) -> ServerMsg {
-        ServerMsg::Scenes { scenes: self.scenes.clone(), levels: self.levels.clone() }
+    pub fn functions_msg(&self) -> ServerMsg {
+        ServerMsg::Functions { functions: self.functions.clone(), levels: self.levels.clone() }
     }
 }
 
@@ -103,14 +186,46 @@ impl Live {
 mod tests {
     use super::*;
 
+    fn led(name: &str, address: u16) -> Fixture {
+        Fixture { name: name.into(), model: "m".into(), address, channels: vec!["Dimmer".into(), "Red".into()] }
+    }
+
     fn live() -> Live {
-        let led = |name: &str, address| Fixture {
-            name: name.into(),
-            model: "m".into(),
-            address,
-            channels: vec!["Dimmer".into(), "Red".into()],
-        };
         Live::new(vec![led("A", 1), led("B", 3)], vec![])
+    }
+
+    fn scene_values(live: &Live, i: usize) -> &SceneValues {
+        match &live.functions[i] {
+            Function::Scene { values, .. } => values,
+        }
+    }
+
+    #[test]
+    fn resolve_maps_names_to_channels_and_reports_missing() {
+        let mut values = SceneValues::new();
+        for (f, c, v) in [("B", "Red", 7), ("A", "Dimmer", 5), ("A", "Blue", 1), ("C", "Dimmer", 1)] {
+            values.entry(f.into()).or_default().insert(c.into(), v);
+        }
+        let (out, missing) = resolve(&values, &[led("A", 1), led("B", 9)]);
+        assert_eq!(out, [(0, 5), (9, 7)]);
+        assert_eq!(missing, ["A/Blue", "C"]);
+    }
+
+    #[test]
+    fn merge_is_htp_with_scaled_levels() {
+        let mut faders = [0u8; UNIVERSE];
+        faders[0] = 100;
+        faders[1] = 200;
+        let red: &[(usize, u8)] = &[(0, 255), (1, 50), (2, 255)];
+        let off: &[(usize, u8)] = &[(3, 255)];
+
+        let out = merge(&faders, [(red, 255), (off, 0)]);
+        assert_eq!(&out[..4], &[255, 200, 255, 0]); // layer wins ch 0, fader wins ch 1, level 0 ignored
+
+        let out = merge(&faders, [(red, 128)]);
+        assert_eq!(&out[..3], &[128, 200, 128]); // 255 at level 128 = 128, still below the fader on ch 1
+
+        assert_eq!(merge(&faders, []), faders);
     }
 
     #[test]
@@ -120,11 +235,11 @@ mod tests {
         live.set(2, 50); // B Dimmer, not picked
         live.record(" wash ", &["A".into(), "nope".into()]).unwrap();
 
-        let scene = &live.scenes[0];
-        assert_eq!(scene.name, "wash");
-        assert_eq!(scene.values.keys().collect::<Vec<_>>(), ["A"]);
-        assert_eq!(scene.values["A"]["Dimmer"], 200);
-        assert_eq!(scene.values["A"]["Red"], 0); // zeros are recorded too
+        assert_eq!(live.functions[0].name(), "wash");
+        let values = scene_values(&live, 0);
+        assert_eq!(values.keys().collect::<Vec<_>>(), ["A"]);
+        assert_eq!(values["A"]["Dimmer"], 200);
+        assert_eq!(values["A"]["Red"], 0); // zeros are recorded too
 
         assert!(live.record("x", &["nope".into()]).is_err());
         assert!(live.record("  ", &["A".into()]).is_err());
@@ -143,8 +258,21 @@ mod tests {
         assert!(!live.set_level("nope", 255));
 
         live.record("red", &["A".into()]).unwrap(); // overwrite with cleared faders, level kept
-        assert_eq!(live.scenes.len(), 1);
+        assert_eq!(live.functions.len(), 1);
         assert_eq!(live.output()[1], 0);
+
+        live.set(1, 255);
+        live.record("red", &["A".into()]).unwrap();
+        live.clear();
+        live.set(2, 9); // B Dimmer, not in the scene
+        assert!(live.edit_start(Some("red")));
+        assert_eq!(&live.faders[..3], &[0, 255, 9]); // scene channels loaded, others untouched
+        assert!(!live.edit_start(Some("nope")));
+        live.set(1, 7); // edit
+        assert!(live.edit_start(None)); // starting again keeps the first backup
+        assert!(live.edit_end());
+        assert_eq!(&live.faders[..3], &[0, 0, 9]); // back to before editing
+        assert!(!live.edit_end());
 
         assert!(live.delete("red"));
         assert!(!live.delete("red"));

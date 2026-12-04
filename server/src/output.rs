@@ -36,7 +36,7 @@ pub fn spawn(mut port: Box<dyn DmxPort>, state: Arc<AppState>) {
         .spawn(move || {
             let mut next = Instant::now();
             loop {
-                let frame = *state.universe.lock().unwrap();
+                let frame = state.live.lock().unwrap().output(); // faders + playing functions
                 if let Err(e) = port.write(&frame) {
                     log::error!("DMX write failed: {e:#}");
                 }
