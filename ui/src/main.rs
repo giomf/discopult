@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 
-use discopult_protocol::{ClientMsg, Fixture, Function, Levels, ServerMsg, UNIVERSE};
+use discopult_protocol::{ClientMsg, Fixture, Function, Levels, ServerMsg, Step, UNIVERSE};
 use leptos::callback::{Callable, Callback};
 use leptos::ev::MouseEvent;
 use leptos::prelude::*;
@@ -29,6 +29,12 @@ fn send(msg: &ClientMsg) {
 
 fn confirm(question: &str) -> bool {
     web_sys::window().and_then(|w| w.confirm_with_message(question).ok()).unwrap_or(false)
+}
+
+fn alert(message: &str) {
+    if let Some(w) = web_sys::window() {
+        let _ = w.alert_with_message(message);
+    }
 }
 
 /// Everything the server tells us; one signal per channel so a change re-renders only that fader.
@@ -109,12 +115,44 @@ struct Edit {
 enum Draft {
     /// The fixtures whose faders go into the scene.
     Scene { fixtures: BTreeSet<String> },
+    Chaser { steps: Vec<Step> },
 }
 
 impl Draft {
+    /// Same labels as `Function::kind`.
+    const KINDS: [&'static str; 2] = ["Scene", "Chaser"];
+
+    /// An empty draft of a type from `KINDS`.
+    fn new(kind: &str) -> Self {
+        match kind {
+            "Chaser" => Draft::Chaser { steps: Vec::new() },
+            _ => Draft::Scene { fixtures: BTreeSet::new() },
+        }
+    }
+
+    fn of(function: &Function) -> Self {
+        match function {
+            Function::Scene { values, .. } => Draft::Scene { fixtures: values.keys().cloned().collect() },
+            Function::Chaser { steps, .. } => Draft::Chaser { steps: steps.clone() },
+        }
+    }
+
     fn kind(&self) -> &'static str {
         match self {
             Draft::Scene { .. } => "Scene",
+            Draft::Chaser { .. } => "Chaser",
+        }
+    }
+
+    /// Ready to save: what the server would accept, given the scene names there are.
+    fn valid(&self, scenes: &[String]) -> bool {
+        match self {
+            Draft::Scene { fixtures } => !fixtures.is_empty(),
+            Draft::Chaser { steps } => {
+                !steps.is_empty()
+                    && steps.iter().all(|s| scenes.contains(&s.scene) && [s.fade_in, s.hold, s.fade_out].iter().all(|t| *t >= 0.0))
+                    && steps.iter().map(|s| s.fade_in + s.hold).sum::<f64>() > 0.0
+            }
         }
     }
 }
@@ -394,10 +432,10 @@ fn FunctionBar(store: Store, edit: RwSignal<Option<Edit>>) -> impl IntoView {
         hidden.set(h);
         save_flag(BAR_HIDDEN, h);
     };
-    // shortcut: scenes are the only type, so "+" starts one; with more types, "+" opens a menu to pick the type
+    // a new function starts as a scene; the editor lets you pick the type
     let add = move |_: MouseEvent| {
         send(&ClientMsg::EditStart { function: None });
-        edit.set(Some(Edit { original: None, name: String::new(), draft: Draft::Scene { fixtures: BTreeSet::new() } }));
+        edit.set(Some(Edit { original: None, name: String::new(), draft: Draft::new("Scene") }));
     };
     let summary = move || {
         let (total, playing) = functions.with(|f| {
@@ -462,14 +500,18 @@ fn FunctionBar(store: Store, edit: RwSignal<Option<Edit>>) -> impl IntoView {
     }
 }
 
-/// The function being made or changed: name (only while new), its fixtures, cancel and save.
+/// The function being made or changed: type and name (only while new), type-specific controls, cancel and save.
 /// Both end the edit and the server puts the faders back to before it started.
 #[component]
 fn Editor(edit: RwSignal<Option<Edit>>, fixtures: RwSignal<Vec<Fixture>>, functions: RwSignal<Vec<Function>>) -> impl IntoView {
     // fixed for the editor's life: it is rebuilt for every new edit
-    let (original, kind) = edit.with_untracked(|e| {
-        let e = e.as_ref().expect("editor only shows while editing");
-        (e.original.clone(), e.draft.kind())
+    let original = edit.with_untracked(|e| e.as_ref().expect("editor only shows while editing").original.clone());
+    // Memo: the type-specific part is rebuilt only when the type changes
+    let kind = Memo::new(move |_| edit.with(|e| e.as_ref().map_or("Scene", |e| e.draft.kind())));
+    let scenes = Memo::new(move |_| {
+        functions.with(|f| {
+            f.iter().filter(|f| matches!(f, Function::Scene { .. })).map(|f| f.name().to_owned()).collect::<Vec<_>>()
+        })
     });
     let name = move || edit.with(|e| e.as_ref().map(|e| e.name.clone()).unwrap_or_default());
     let set_name = move |n: String| {
@@ -479,35 +521,34 @@ fn Editor(edit: RwSignal<Option<Edit>>, fixtures: RwSignal<Vec<Fixture>>, functi
             }
         })
     };
-    let set_fixtures = move |all: bool| {
-        let names = if all { fixtures.with_untracked(|f| f.iter().map(|f| f.name.clone()).collect()) } else { BTreeSet::new() };
-        edit.update(|e| match e {
-            Some(Edit { draft: Draft::Scene { fixtures }, .. }) => *fixtures = names,
-            None => {}
+    let set_kind = move |k: &'static str| {
+        edit.update(|e| {
+            if let Some(e) = e
+                && e.draft.kind() != k
+            {
+                e.draft = Draft::new(k);
+            }
         })
     };
-    let count = move || {
-        edit.with(|e| match e {
-            Some(Edit { draft: Draft::Scene { fixtures }, .. }) => fixtures.len(),
-            None => 0,
-        })
+    let valid = move || {
+        !name().trim().is_empty() && scenes.with(|s| edit.with(|e| e.as_ref().is_some_and(|e| e.draft.valid(s))))
     };
-    let valid = move || !name().trim().is_empty() && count() > 0;
 
     let save = {
         let original = original.clone();
         move |_: MouseEvent| {
             let Some(Edit { name, draft, .. }) = edit.get_untracked() else { return };
             let name = name.trim().to_owned();
-            let taken = functions.with_untracked(|f| f.iter().any(|x| x.name() == name));
-            if original.is_none() && taken && !confirm(&format!("Overwrite '{name}'?")) {
-                return;
+            let taken = functions.with_untracked(|f| f.iter().find(|x| x.name() == name).map(Function::kind));
+            match taken {
+                Some(k) if k != draft.kind() => return alert(&format!("'{name}' is already a {}.", k.to_lowercase())),
+                Some(_) if original.is_none() && !confirm(&format!("Overwrite '{name}'?")) => return,
+                _ => {}
             }
-            match draft {
-                Draft::Scene { fixtures } => {
-                    send(&ClientMsg::SceneRecord { name, fixtures: fixtures.into_iter().collect() })
-                }
-            }
+            send(&match draft {
+                Draft::Scene { fixtures } => ClientMsg::SceneRecord { name, fixtures: fixtures.into_iter().collect() },
+                Draft::Chaser { steps } => ClientMsg::ChaserRecord { name, steps },
+            });
             send(&ClientMsg::EditEnd); // after the record: one socket keeps the order
             edit.set(None);
         }
@@ -517,30 +558,34 @@ fn Editor(edit: RwSignal<Option<Edit>>, fixtures: RwSignal<Vec<Fixture>>, functi
         edit.set(None);
     };
 
-    // the fixtures in the scene, in patch order
-    let included = move || {
-        edit.with(|e| match e {
-            Some(Edit { draft: Draft::Scene { fixtures: chosen }, .. }) => {
-                fixtures.with(|f| f.iter().filter(|f| chosen.contains(&f.name)).map(|f| f.name.clone()).collect())
-            }
-            _ => Vec::new(),
-        })
-    };
-    let remove = move |name: String| {
-        edit.update(|e| {
-            if let Some(Edit { draft: Draft::Scene { fixtures }, .. }) = e {
-                fixtures.remove(&name);
-            }
-        })
-    };
-
     let fixed_name = original.is_some();
     view! {
-        // left: what it is, its name, cancel/save; right, after a separator: the fixtures in the scene
+        // left: the same for every type (what it is, its name, cancel/save), so switching type moves nothing there;
+        // right, after a separator: what belongs to the type
         <div class="editor">
             <div class="editor-meta">
                 <div class="editor-title">
-                    <h2>{format!("{} {}", if original.is_some() { "Edit" } else { "New" }, kind.to_lowercase())}</h2>
+                    {match original {
+                        Some(_) => view! { <h2>{move || format!("Edit {}", kind.get().to_lowercase())}</h2> }.into_any(),
+                        None => {
+                            view! {
+                                <h2>"New"</h2>
+                                <nav class="kinds" aria-label="Type">
+                                    {Draft::KINDS
+                                        .into_iter()
+                                        .map(|k| {
+                                            view! {
+                                                <button class:active=move || kind.get() == k on:click=move |_| set_kind(k)>
+                                                    {k}
+                                                </button>
+                                            }
+                                        })
+                                        .collect_view()}
+                                </nav>
+                            }
+                                .into_any()
+                        }
+                    }}
                 </div>
                 <label class="field">
                     <span>"Name"</span>
@@ -557,47 +602,233 @@ fn Editor(edit: RwSignal<Option<Edit>>, fixtures: RwSignal<Vec<Fixture>>, functi
                 </div>
             </div>
             <div class="editor-body">
-                <div class="side-head">
-                    <h3>"Fixtures in this scene"</h3>
-                    <span class="count">{move || included().len()}</span>
-                    <span class="spacer"></span>
-                    <button class="link" on:click=move |_| set_fixtures(true)>"All"</button>
-                    <button class="link" on:click=move |_| set_fixtures(false)>"None"</button>
-                </div>
-                <div class="chips">
-                    {move || {
-                        included()
-                            .into_iter()
-                            .map(|name| {
-                                let label = format!("Take {name} out");
-                                let n = name.clone();
-                                view! {
-                                    <span class="chip">
-                                        {name}
-                                        <button
-                                            class="link danger"
-                                            title="Take out"
-                                            aria-label=label
-                                            on:click=move |_| remove(n.clone())
-                                        >
-                                            "✕"
-                                        </button>
-                                    </span>
-                                }
-                            })
-                            .collect_view()
-                    }}
-                </div>
-                <p class="hint">
-                    {move || {
-                        if included().is_empty() {
-                            "No fixtures yet: move a fader or tap a fixture name above."
-                        } else {
-                            "Move a fader or tap a fixture name above to add one."
-                        }
-                    }}
-                </p>
+                {move || match kind.get() {
+                    "Chaser" => view! { <StepsEditor edit=edit scenes=scenes /> }.into_any(),
+                    _ => view! { <SceneSelection edit=edit fixtures=fixtures /> }.into_any(),
+                }}
             </div>
+        </div>
+    }
+}
+
+/// Scene editor part: the fixtures in the scene, in patch order, each with ✕ to take it out; all or none.
+/// Fixtures are added on the faders above (moving one, or tapping its name).
+#[component]
+fn SceneSelection(edit: RwSignal<Option<Edit>>, fixtures: RwSignal<Vec<Fixture>>) -> impl IntoView {
+    let set_fixtures = move |all: bool| {
+        let names = if all { fixtures.with_untracked(|f| f.iter().map(|f| f.name.clone()).collect()) } else { BTreeSet::new() };
+        edit.update(|e| {
+            if let Some(Edit { draft: Draft::Scene { fixtures }, .. }) = e {
+                *fixtures = names;
+            }
+        })
+    };
+    let included = move || {
+        edit.with(|e| match e {
+            Some(Edit { draft: Draft::Scene { fixtures: chosen }, .. }) => {
+                fixtures.with(|f| f.iter().filter(|f| chosen.contains(&f.name)).map(|f| f.name.clone()).collect())
+            }
+            _ => Vec::new(),
+        })
+    };
+    let remove = move |name: String| {
+        edit.update(|e| {
+            if let Some(Edit { draft: Draft::Scene { fixtures }, .. }) = e {
+                fixtures.remove(&name);
+            }
+        })
+    };
+    view! {
+        <div class="side-head">
+            <h3>"Fixtures in this scene"</h3>
+            <span class="count">{move || included().len()}</span>
+            <span class="spacer"></span>
+            <button class="link" on:click=move |_| set_fixtures(true)>"All"</button>
+            <button class="link" on:click=move |_| set_fixtures(false)>"None"</button>
+        </div>
+        <div class="chips">
+            {move || {
+                included()
+                    .into_iter()
+                    .map(|name| {
+                        let label = format!("Take {name} out");
+                        let n = name.clone();
+                        view! {
+                            <span class="chip">
+                                {name}
+                                <button class="link danger" title="Take out" aria-label=label on:click=move |_| remove(n.clone())>
+                                    "✕"
+                                </button>
+                            </span>
+                        }
+                    })
+                    .collect_view()
+            }}
+        </div>
+        <p class="hint">
+            {move || {
+                if included().is_empty() {
+                    "No fixtures yet: move a fader or tap a fixture name above."
+                } else {
+                    "Move a fader or tap a fixture name above to add one."
+                }
+            }}
+        </p>
+    }
+}
+
+/// Change the steps of the chaser being edited; nothing if it isn't one.
+fn update_steps(edit: RwSignal<Option<Edit>>, f: impl FnOnce(&mut Vec<Step>)) {
+    edit.update(|e| {
+        if let Some(Edit { draft: Draft::Chaser { steps }, .. }) = e {
+            f(steps);
+        }
+    })
+}
+
+/// Read step `i` of the chaser being edited, or the default if there is none.
+fn step_value<T: Default>(edit: RwSignal<Option<Edit>>, i: usize, f: impl FnOnce(&Step) -> T) -> T {
+    edit.with(|e| match e {
+        Some(Edit { draft: Draft::Chaser { steps }, .. }) => steps.get(i).map(f).unwrap_or_default(),
+        _ => T::default(),
+    })
+}
+
+/// Chaser editor part: the steps as cards side by side in play order (scene, times in seconds, move, remove); add at the end.
+#[component]
+fn StepsEditor(edit: RwSignal<Option<Edit>>, scenes: Memo<Vec<String>>) -> impl IntoView {
+    // Memo: rows are rebuilt only when steps are added or removed, so a field keeps focus while typing
+    let count = Memo::new(move |_| {
+        edit.with(|e| match e {
+            Some(Edit { draft: Draft::Chaser { steps }, .. }) => steps.len(),
+            _ => 0,
+        })
+    });
+    // a new step repeats the last one's times, so a chase of equal steps is quick to build
+    let add = move |_: MouseEvent| {
+        let Some(scene) = scenes.with_untracked(|s| s.first().cloned()) else { return };
+        update_steps(edit, |steps| {
+            let (fade_in, hold, fade_out) = steps.last().map_or((0.0, 1.0, 0.0), |s| (s.fade_in, s.hold, s.fade_out));
+            steps.push(Step { scene, fade_in, hold, fade_out });
+        })
+    };
+    let row = move |i: usize| {
+        let scene = move || step_value(edit, i, |s| s.scene.clone());
+        let options = move || {
+            let current = scene();
+            let mut names = scenes.get();
+            if !names.contains(&current) {
+                names.insert(0, current.clone()); // a deleted scene, shown so the step can be changed
+            }
+            names
+                .into_iter()
+                .map(|n| {
+                    let missing = !scenes.with(|s| s.contains(&n));
+                    let label = if missing { format!("{n} (missing)") } else { n.clone() };
+                    view! {
+                        <option value=n.clone() selected=n == current disabled=missing>
+                            {label}
+                        </option>
+                    }
+                })
+                .collect_view()
+        };
+        let time = move |label: &'static str, get: fn(&Step) -> f64, set: fn(&mut Step, f64)| {
+            view! {
+                <label>
+                    {label}
+                    <input
+                        type="number"
+                        min="0"
+                        step="0.1"
+                        inputmode="decimal"
+                        prop:value=move || step_value(edit, i, get).to_string()
+                        on:focus={|ev| event_target::<HtmlInputElement>(&ev).select()}
+                        // applied on Enter or leaving the field; not a time: show the old value again
+                        on:change={move |ev| match event_target_value(&ev).trim().parse::<f64>() {
+                            Ok(t) if t.is_finite() => update_steps(edit, |steps| set(&mut steps[i], t.max(0.0))),
+                            _ => event_target::<HtmlInputElement>(&ev).set_value(&step_value(edit, i, get).to_string()),
+                        }}
+                    />
+                </label>
+            }
+        };
+        view! {
+            <div class="step">
+                <div class="step-head">
+                    <span class="step-no">{i + 1}</span>
+                    <span class="spacer"></span>
+                    <button
+                        class="link"
+                        title="Move left"
+                        aria-label=format!("Step {}: move left", i + 1)
+                        disabled=i == 0
+                        on:click=move |_| update_steps(edit, |steps| steps.swap(i - 1, i))
+                    >
+                        "←"
+                    </button>
+                    <button
+                        class="link"
+                        title="Move right"
+                        aria-label=format!("Step {}: move right", i + 1)
+                        // braces: a bare `>` would end the tag inside view!
+                        disabled={move || i + 1 >= count.get()}
+                        on:click=move |_| update_steps(edit, |steps| steps.swap(i, i + 1))
+                    >
+                        "→"
+                    </button>
+                    <button
+                        class="link danger"
+                        title="Remove"
+                        aria-label=format!("Step {}: remove", i + 1)
+                        on:click=move |_| update_steps(edit, |steps| {
+                            steps.remove(i);
+                        })
+                    >
+                        "✕"
+                    </button>
+                </div>
+                <select
+                    aria-label=format!("Step {}: scene", i + 1)
+                    on:change=move |ev| {
+                        let n = event_target_value(&ev);
+                        update_steps(edit, |steps| steps[i].scene = n);
+                    }
+                >
+                    {options}
+                </select>
+                <div class="step-times">
+                    {time("in", |s| s.fade_in, |s, t| s.fade_in = t)}
+                    {time("hold", |s| s.hold, |s, t| s.hold = t)}
+                    {time("out", |s| s.fade_out, |s, t| s.fade_out = t)}
+                </div>
+            </div>
+        }
+    };
+
+    view! {
+        <div class="side-head">
+            <h3>"Steps"</h3>
+            <span class="count">{move || count.get()}</span>
+        </div>
+        <div class="steps-wrap">
+            // steps side by side, left to right in play order, like a timeline
+            <div class="steps">
+                {move || (0..count.get()).map(row).collect_view()}
+                {move || {
+                    if scenes.with(Vec::is_empty) {
+                        view! { <p class="hint">"Record a scene first: steps play scenes."</p> }.into_any()
+                    } else {
+                        view! {
+                            <button class="step step-add" on:click=add>
+                                "+ step"
+                            </button>
+                        }
+                            .into_any()
+                    }
+                }}
+            </div>
+            <p class="hint">"Seconds. A step fades in, holds, then fades out while the next one runs."</p>
         </div>
     }
 }
@@ -608,11 +839,10 @@ fn Editor(edit: RwSignal<Option<Edit>>, fixtures: RwSignal<Vec<Fixture>>, functi
 fn FunctionStrip(function: Function, levels: RwSignal<Levels>, edit: RwSignal<Option<Edit>>) -> impl IntoView {
     let name = function.name().to_owned();
     let kind = function.kind();
-    let draft = match &function {
-        Function::Scene { values, .. } => Draft::Scene { fixtures: values.keys().cloned().collect() },
-    };
+    let draft = Draft::of(&function);
     let details = match &draft {
         Draft::Scene { fixtures } => format!("Fixtures: {}", fixtures.iter().cloned().collect::<Vec<_>>().join(", ")),
+        Draft::Chaser { steps } => format!("Steps: {}", steps.iter().map(|s| s.scene.as_str()).collect::<Vec<_>>().join(" → ")),
     };
     // Memo is Copy: view! builds children before attributes, so a plain closure would be moved too early
     let busy = Memo::new(move |_| edit.with(Option::is_some));

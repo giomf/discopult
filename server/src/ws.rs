@@ -106,6 +106,14 @@ fn apply(state: &AppState, from: u64, msg: ClientMsg) {
             }
             Err(e) => log::warn!("client {from}: {e}"),
         },
+        ClientMsg::ChaserRecord { name, steps } => match live.record_chaser(&name, steps) {
+            Ok(()) => {
+                broadcast(true, live.functions_msg());
+                drop(live);
+                save(state);
+            }
+            Err(e) => log::warn!("client {from}: {e}"),
+        },
         ClientMsg::FunctionDelete { name } => {
             if live.delete(&name) {
                 broadcast(true, live.functions_msg());

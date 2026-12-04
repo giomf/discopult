@@ -151,6 +151,14 @@ fn check_functions(functions: &[Function], fixtures: &[Fixture]) -> anyhow::Resu
                     log::warn!("scene '{name}': not in the patch, skipped: {}", missing.join(", "));
                 }
             }
+            Function::Chaser { steps, .. } => {
+                crate::live::check_steps(steps).map_err(|e| anyhow::anyhow!("chaser '{name}': {e}"))?;
+                let is_scene = |n: &str| functions.iter().any(|f| matches!(f, Function::Scene { name, .. } if name == n));
+                let missing: Vec<&str> = steps.iter().map(|s| s.scene.as_str()).filter(|n| !is_scene(n)).collect();
+                if !missing.is_empty() {
+                    log::warn!("chaser '{name}': no such scenes, steps skipped: {}", missing.join(", "));
+                }
+            }
         }
     }
     Ok(())
@@ -159,7 +167,7 @@ fn check_functions(functions: &[Function], fixtures: &[Fixture]) -> anyhow::Resu
 /// Replace the `[[function]]` entries of the project file, keeping everything else as written.
 /// Scene values are written in patch order, one inline table per fixture.
 pub fn save_functions(path: &Path, functions: &[Function], fixtures: &[Fixture]) -> anyhow::Result<()> {
-    use toml_edit::{ArrayOfTables, DocumentMut, InlineTable, Item, Table, value};
+    use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
 
     let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     let mut doc: DocumentMut = text.parse().with_context(|| path.display().to_string())?;
@@ -171,6 +179,20 @@ pub fn save_functions(path: &Path, functions: &[Function], fixtures: &[Fixture])
         table.insert("name", value(function.name()));
         match function {
             Function::Scene { values: scene, .. } => table.insert("values", Item::Table(scene_table(scene, fixtures))),
+            Function::Chaser { steps, .. } => {
+                // [[function.steps]] blocks; times rounded to ms so the file doesn't show float noise
+                let mut list = ArrayOfTables::new();
+                for s in steps {
+                    let ms = |t: f64| (t * 1000.0).round() / 1000.0;
+                    let mut step = Table::new();
+                    step.insert("scene", value(&s.scene));
+                    step.insert("fade_in", value(ms(s.fade_in)));
+                    step.insert("hold", value(ms(s.hold)));
+                    step.insert("fade_out", value(ms(s.fade_out)));
+                    list.push(step);
+                }
+                table.insert("steps", Item::ArrayOfTables(list))
+            }
         };
         list.push(table);
     }
@@ -278,14 +300,18 @@ mod tests {
         let mut values = discopult_protocol::SceneValues::new();
         values.entry("LED 1".into()).or_default().extend([("c2".to_string(), 255), ("c0".to_string(), 9)]);
         let scene = Function::Scene { name: "Red wash".into(), values };
-        save_functions(&path, std::slice::from_ref(&scene), &fixtures).unwrap();
+        let step = discopult_protocol::Step { scene: "Red wash".into(), fade_in: 0.1, hold: 1.0, fade_out: 0.0 };
+        let chaser = Function::Chaser { name: "Chase".into(), steps: vec![step] };
+        let functions = [scene, chaser];
+        save_functions(&path, &functions, &fixtures).unwrap();
 
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.starts_with(patch_text), "patch part changed:\n{text}");
         assert!(text.contains("type = \"scene\"\nname = \"Red wash\""), "unexpected function format:\n{text}");
         assert!(text.contains(r#""LED 1" = { c0 = 9, c2 = 255 }"#), "unexpected scene format:\n{text}");
         let project: Project = parse(&path).unwrap();
-        assert_eq!(project.function, [scene]);
+        assert!(text.contains("[[function.steps]]\nscene = \"Red wash\"\nfade_in = 0.1\nhold = 1.0\nfade_out = 0.0"), "unexpected chaser format:\n{text}");
+        assert_eq!(project.function, functions);
 
         save_functions(&path, &[], &fixtures).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap().trim_end(), patch_text.trim_end());

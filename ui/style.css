@@ -123,6 +123,7 @@ nav button.active { color: var(--fg); border-color: var(--accent); }
 .editor { display: flex; align-items: stretch; gap: 16px; overflow-y: auto; padding: 8px 12px; border: 1px solid var(--accent); border-radius: 6px; }
 .editor-meta { flex: 0 0 240px; display: flex; flex-direction: column; gap: 10px; }
 .editor-title { display: flex; align-items: center; gap: 10px; }
+.editor-title nav button { padding: 2px 10px; }
 /* a labelled control: small grey label above it */
 .field { display: flex; flex-direction: column; gap: 4px; }
 .field > span { color: var(--muted); font-size: 0.8rem; }
@@ -135,6 +136,18 @@ nav button.active { color: var(--fg); border-color: var(--accent); }
 .count { color: var(--muted); font-variant-numeric: tabular-nums; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .chip { display: inline-flex; align-items: center; gap: 8px; padding: 3px 8px 3px 10px; background: var(--bg); border: 1px solid var(--border); border-radius: 999px; }
+/* chaser steps: cards side by side in play order; scene, then the three times in seconds */
+.steps-wrap { display: flex; flex-direction: column; gap: 6px; }
+.steps { display: flex; gap: 8px; align-items: stretch; overflow-x: auto; padding-bottom: 4px; }
+.step { flex: 0 0 170px; display: flex; flex-direction: column; gap: 6px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; }
+.step-add { align-items: center; justify-content: center; min-height: 120px; border-style: dashed; background: none; color: var(--accent); font: inherit; cursor: pointer; }
+.step-head { display: flex; align-items: center; gap: 8px; }
+.step-no { color: var(--muted); font-variant-numeric: tabular-nums; min-width: 1.2em; }
+.step select { width: 100%; min-width: 0; padding: 4px; font: inherit; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 4px; }
+.step-times { display: flex; flex-direction: column; gap: 4px; color: var(--muted); font-size: 0.85rem; }
+.step-times label { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
+.step-times input { width: 52px; padding: 2px 4px; font: inherit; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 4px; }
+.step-times input:focus, .step select:focus { outline: none; border-color: var(--accent); }
 .editor input[type="text"] {
   width: 100%; padding: 6px 8px; font: inherit;
   background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 4px;

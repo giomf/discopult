@@ -17,6 +17,8 @@ pub enum ClientMsg {
     Clear,
     /// Store the current fader values of these fixtures as a scene; overwrites a scene of that name.
     SceneRecord { name: String, fixtures: Vec<String> },
+    /// Store a chaser; overwrites a chaser of that name.
+    ChaserRecord { name: String, steps: Vec<Step> },
     /// Any function: how strongly it plays, 0 = off.
     FunctionLevel { name: String, level: u8 },
     /// Start editing: the faders are remembered, then an existing function's values go onto them (None: a new
@@ -54,12 +56,18 @@ pub enum Function {
         #[serde(default)]
         values: SceneValues,
     },
+    /// Scenes one after another, looping while its level is above 0.
+    Chaser {
+        name: String,
+        #[serde(default)]
+        steps: Vec<Step>,
+    },
 }
 
 impl Function {
     pub fn name(&self) -> &str {
         match self {
-            Function::Scene { name, .. } => name,
+            Function::Scene { name, .. } | Function::Chaser { name, .. } => name,
         }
     }
 
@@ -67,8 +75,24 @@ impl Function {
     pub fn kind(&self) -> &'static str {
         match self {
             Function::Scene { .. } => "Scene",
+            Function::Chaser { .. } => "Chaser",
         }
     }
+}
+
+/// One step of a chaser: a scene fades in, holds, and fades out while the next step fades in.
+/// Times in seconds; a step lasts `fade_in + hold`, its fade out overlaps the next steps.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Step {
+    /// Name of a scene.
+    pub scene: String,
+    #[serde(default)]
+    pub fade_in: f64,
+    #[serde(default)]
+    pub hold: f64,
+    #[serde(default)]
+    pub fade_out: f64,
 }
 
 /// Function name -> level 0-255. Missing means 0 (off).

@@ -1,17 +1,21 @@
 //! Everything that changes while running: faders, functions and their levels, and the output merge.
 
-use discopult_protocol::{Fixture, Function, Levels, SceneValues, ServerMsg, UNIVERSE};
+use std::collections::HashMap;
+use std::time::Instant;
+
+use discopult_protocol::{Fixture, Function, Levels, SceneValues, ServerMsg, Step, UNIVERSE};
 
 pub struct Live {
     pub fixtures: Vec<Fixture>,
     pub faders: [u8; UNIVERSE],
     pub functions: Vec<Function>,
     pub levels: Levels,
-    /// DMX values per function, same order as `functions`; recomputed when functions change.
-    /// shortcut: static per function, fine for scenes; sequences will compute theirs per tick
+    /// DMX values per scene, same order as `functions` (empty for other types); recomputed when functions change.
     layers: Vec<Vec<(usize, u8)>>,
     /// Faders from before editing started; put back when editing ends.
     before_edit: Option<[u8; UNIVERSE]>,
+    /// When each playing function went up from level 0; chasers run from there.
+    started: HashMap<String, Instant>,
 }
 
 /// DMX channels (0-based) and values of scene values in the given patch,
@@ -54,9 +58,61 @@ pub fn merge<'a>(faders: &[u8], layers: impl IntoIterator<Item = (&'a [(usize, u
     out
 }
 
+/// How much each step of a chaser shows, 0.0-1.0, `t` seconds after the chaser started; in step order.
+/// The chaser loops; a step's fade out runs on into the next steps, also across the loop.
+/// shortcut: a fade out longer than the whole loop is cut off after one loop; fine for normal chases
+pub fn step_envelopes(steps: &[Step], t: f64) -> Vec<f64> {
+    let cycle: f64 = steps.iter().map(|s| s.fade_in + s.hold).sum();
+    if cycle <= 0.0 {
+        return vec![0.0; steps.len()];
+    }
+    let pos = t % cycle;
+    let mut start = 0.0;
+    steps
+        .iter()
+        .map(|s| {
+            // seconds since this step began in the current loop, and in the previous one (still fading out)
+            let env = [pos - start, pos - start + cycle]
+                .into_iter()
+                .filter(|&r| r >= 0.0 && r <= t)
+                .map(|r| envelope(s, r))
+                .fold(0.0, f64::max);
+            start += s.fade_in + s.hold;
+            env
+        })
+        .collect()
+}
+
+/// One step `r` seconds after it began: ramp up, hold, ramp down, off.
+fn envelope(s: &Step, r: f64) -> f64 {
+    if r < s.fade_in {
+        r / s.fade_in
+    } else if r < s.fade_in + s.hold {
+        1.0
+    } else if r < s.fade_in + s.hold + s.fade_out {
+        1.0 - (r - s.fade_in - s.hold) / s.fade_out
+    } else {
+        0.0
+    }
+}
+
+/// Steps the server can play: at least one, times are finite and not negative, and the loop takes time.
+pub fn check_steps(steps: &[Step]) -> Result<(), String> {
+    if steps.is_empty() {
+        return Err("no steps".into());
+    }
+    if let Some(s) = steps.iter().find(|s| [s.fade_in, s.hold, s.fade_out].iter().any(|t| !t.is_finite() || *t < 0.0)) {
+        return Err(format!("step '{}': times must be 0 or more seconds", s.scene));
+    }
+    if steps.iter().map(|s| s.fade_in + s.hold).sum::<f64>() <= 0.0 {
+        return Err("all steps take 0 seconds".into());
+    }
+    Ok(())
+}
+
 impl Live {
     pub fn new(fixtures: Vec<Fixture>, functions: Vec<Function>) -> Self {
-        let mut live = Self { fixtures, faders: [0; UNIVERSE], functions, levels: Levels::new(), layers: Vec::new(), before_edit: None };
+        let mut live = Self { fixtures, faders: [0; UNIVERSE], functions, levels: Levels::new(), layers: Vec::new(), before_edit: None, started: HashMap::new() };
         live.relayer();
         live
     }
@@ -67,6 +123,7 @@ impl Live {
             .iter()
             .map(|f| match f {
                 Function::Scene { values, .. } => resolve(values, &self.fixtures).0,
+                Function::Chaser { .. } => Vec::new(),
             })
             .collect();
     }
@@ -77,8 +134,31 @@ impl Live {
 
     /// What goes out on the wire right now.
     pub fn output(&self) -> [u8; UNIVERSE] {
-        let levels = self.functions.iter().map(|f| self.level(f.name()));
-        merge(&self.faders, self.layers.iter().map(Vec::as_slice).zip(levels))
+        self.output_at(Instant::now())
+    }
+
+    fn output_at(&self, now: Instant) -> [u8; UNIVERSE] {
+        let mut layers = Vec::new();
+        for (f, scene) in self.functions.iter().zip(&self.layers) {
+            let level = self.level(f.name());
+            if level == 0 {
+                continue;
+            }
+            match f {
+                Function::Scene { .. } => layers.push((scene.as_slice(), level)),
+                Function::Chaser { name, steps } => {
+                    let t = self.started.get(name).map_or(0.0, |s| now.saturating_duration_since(*s).as_secs_f64());
+                    for (step, env) in steps.iter().zip(step_envelopes(steps, t)) {
+                        // steps name scenes; anything else or a missing scene is skipped
+                        let i = self.functions.iter().position(|f| matches!(f, Function::Scene { name, .. } if *name == step.scene));
+                        if let Some(i) = i {
+                            layers.push((self.layers[i].as_slice(), (f64::from(level) * env).round() as u8));
+                        }
+                    }
+                }
+            }
+        }
+        merge(&self.faders, layers)
     }
 
     /// False if `ch` is out of range.
@@ -112,11 +192,31 @@ impl Live {
         if values.is_empty() {
             return Err(format!("scene '{name}': none of the fixtures {fixtures:?} is patched"));
         }
-        let scene = Function::Scene { name: name.to_owned(), values };
-        // shortcut: overwrites whatever has that name; once sequences exist, refuse to overwrite a non-scene
-        match self.functions.iter_mut().find(|f| f.name() == name) {
-            Some(existing) => *existing = scene,
-            None => self.functions.push(scene),
+        self.store(Function::Scene { name: name.to_owned(), values })
+    }
+
+    /// Store chaser `name`, replacing a chaser of that name. Its steps must name existing scenes.
+    pub fn record_chaser(&mut self, name: &str, steps: Vec<Step>) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("chaser name is empty".into());
+        }
+        check_steps(&steps).map_err(|e| format!("chaser '{name}': {e}"))?;
+        let is_scene = |n: &str| self.functions.iter().any(|f| matches!(f, Function::Scene { name, .. } if name == n));
+        if let Some(s) = steps.iter().find(|s| !is_scene(&s.scene)) {
+            return Err(format!("chaser '{name}': no scene '{}'", s.scene));
+        }
+        self.store(Function::Chaser { name: name.to_owned(), steps })
+    }
+
+    /// Add `function`, or replace the one with its name if that is of the same type.
+    fn store(&mut self, function: Function) -> Result<(), String> {
+        match self.functions.iter_mut().find(|f| f.name() == function.name()) {
+            Some(existing) if existing.kind() != function.kind() => {
+                return Err(format!("'{}' is already a {}", function.name(), existing.kind().to_lowercase()));
+            }
+            Some(existing) => *existing = function,
+            None => self.functions.push(function),
         }
         self.relayer();
         Ok(())
@@ -154,6 +254,7 @@ impl Live {
         let before = self.functions.len();
         self.functions.retain(|f| f.name() != name);
         self.levels.remove(name);
+        self.started.remove(name);
         self.relayer();
         self.functions.len() != before
     }
@@ -162,6 +263,12 @@ impl Live {
     pub fn set_level(&mut self, name: &str, level: u8) -> bool {
         if !self.functions.iter().any(|f| f.name() == name) {
             return false;
+        }
+        // a chaser starts at its first step whenever it comes up from 0
+        if level == 0 {
+            self.started.remove(name);
+        } else if self.level(name) == 0 {
+            self.started.insert(name.to_owned(), Instant::now());
         }
         self.levels.insert(name.to_owned(), level);
         true
@@ -197,6 +304,7 @@ mod tests {
     fn scene_values(live: &Live, i: usize) -> &SceneValues {
         match &live.functions[i] {
             Function::Scene { values, .. } => values,
+            other => panic!("not a scene: {other:?}"),
         }
     }
 
@@ -277,5 +385,64 @@ mod tests {
         assert!(live.delete("red"));
         assert!(!live.delete("red"));
         assert!(live.levels.is_empty());
+    }
+
+    fn step(scene: &str, fade_in: f64, hold: f64, fade_out: f64) -> Step {
+        Step { scene: scene.into(), fade_in, hold, fade_out }
+    }
+
+    #[test]
+    fn step_envelopes_fade_hold_and_loop() {
+        // a: up in 1 s, hold 1 s, down in 1 s while b holds 2 s; one loop = 4 s
+        let steps = [step("a", 1.0, 1.0, 1.0), step("b", 0.0, 2.0, 0.0)];
+        let at = |t| step_envelopes(&steps, t);
+        assert_eq!(at(0.0), [0.0, 0.0]);
+        assert_eq!(at(0.5), [0.5, 0.0]);
+        assert_eq!(at(1.5), [1.0, 0.0]);
+        assert_eq!(at(2.5), [0.5, 1.0]); // a fades out over b
+        assert_eq!(at(3.5), [0.0, 1.0]);
+        assert_eq!(at(4.5), [0.5, 0.0]); // second loop
+        // b's fade out runs across the loop end, but only once b has played
+        let steps = [step("a", 0.0, 1.0, 0.0), step("b", 0.0, 1.0, 1.0)];
+        assert_eq!(step_envelopes(&steps, 2.5), [1.0, 0.5]);
+        assert_eq!(step_envelopes(&steps, 0.5), [1.0, 0.0]);
+        assert_eq!(step_envelopes(&[step("a", 0.0, 0.0, 1.0)], 1.0), [0.0]); // loop of 0 s: dark, no panic
+    }
+
+    #[test]
+    fn chaser_records_checks_and_plays() {
+        let mut live = live();
+        live.set(1, 255); // A Red
+        live.record("red", &["A".into()]).unwrap();
+        live.clear();
+        live.set(3, 255); // B Red
+        live.record("blue", &["B".into()]).unwrap();
+        live.clear();
+
+        assert!(live.record_chaser("chase", vec![]).is_err());
+        assert!(live.record_chaser("chase", vec![step("nope", 0.0, 1.0, 0.0)]).is_err());
+        assert!(live.record_chaser("chase", vec![step("red", -1.0, 1.0, 0.0)]).is_err());
+        assert!(live.record_chaser("red", vec![step("blue", 0.0, 1.0, 0.0)]).is_err()); // a scene's name
+        live.record_chaser(" chase ", vec![step("red", 0.0, 1.0, 0.0), step("blue", 0.0, 1.0, 0.0)]).unwrap();
+        assert!(live.record("chase", &["A".into()]).is_err()); // and the other way round
+        assert_eq!(live.functions[2].name(), "chase");
+
+        assert!(live.set_level("chase", 255));
+        let t0 = live.started["chase"];
+        let at = |live: &Live, s: f64| live.output_at(t0 + std::time::Duration::from_secs_f64(s));
+        assert_eq!(&at(&live, 0.5)[..4], &[0, 255, 0, 0]); // step 1: red
+        assert_eq!(&at(&live, 1.5)[..4], &[0, 0, 0, 255]); // step 2: blue
+        assert_eq!(&at(&live, 2.5)[..4], &[0, 255, 0, 0]); // looped
+
+        live.set_level("chase", 128); // level scales, the run goes on
+        assert_eq!(live.started["chase"], t0);
+        assert_eq!(at(&live, 0.5)[1], 128);
+        live.set_level("chase", 0);
+        assert!(!live.started.contains_key("chase"));
+        live.set_level("chase", 255);
+        assert!(live.started["chase"] >= t0); // starts over
+
+        assert!(live.delete("red")); // a step whose scene is gone is skipped
+        assert_eq!(&at(&live, 0.5)[..4], &[0, 0, 0, 0]);
     }
 }
