@@ -198,6 +198,8 @@ fn App() -> impl IntoView {
     let mode = RwSignal::new(Mode::Program);
     let programmer = RwSignal::new(Programmer::Fixtures);
     let edit = RwSignal::new(None::<Edit>);
+    // Show mode: is the panel being edited (its toggle sits in the header)
+    let panel_editing = RwSignal::new(false);
     connect(store.clone(), online);
 
     let output = store.output;
@@ -210,72 +212,104 @@ fn App() -> impl IntoView {
             </button>
         }
     };
-    // "⋯" menu: a native <details>, closed by a click outside it or by choosing an entry
-    let menu = NodeRef::<leptos::html::Details>::new();
-    let close_menu = move || {
-        if let Some(menu) = menu.get_untracked() {
-            menu.set_open(false);
+    // the page connects at once; only a connection that is still missing after a moment counts as offline
+    let grace_over = RwSignal::new(false);
+    set_timeout(move || grace_over.set(true), std::time::Duration::from_millis(1500));
+    let reload = move |_: MouseEvent| {
+        if let Some(w) = web_sys::window() {
+            let _ = w.location().reload();
         }
     };
-    let outside_click = window_event_listener(leptos::ev::click, move |e| {
-        let inside = menu.get_untracked().is_some_and(|menu| {
-            e.target().and_then(|t| t.dyn_into::<web_sys::Node>().ok()).is_some_and(|n| menu.contains(Some(&n)))
-        });
-        if !inside {
-            close_menu();
+    let view_button = move |p: Programmer, label: &'static str| {
+        view! {
+            <button class:active=move || programmer.get() == p on:click=move |_| programmer.set(p)>
+                {label}
+            </button>
         }
-    });
-    std::mem::forget(outside_click); // the app lives as long as the page
-    let toggle_dmx = move |_: MouseEvent| {
-        programmer.update(|p| *p = if *p == Programmer::Dmx { Programmer::Fixtures } else { Programmer::Dmx });
-        close_menu();
     };
 
     view! {
+        {move || {
+            (grace_over.get() && !online.get())
+                .then(|| {
+                    view! {
+                        <div class="offline" role="alert">
+                            "Offline: changes aren't reaching the lights."
+                            <button class="btn" on:click=reload>"Reload"</button>
+                        </div>
+                    }
+                })
+        }}
         <header>
+            <span
+                class="status-dot"
+                class:online=move || online.get()
+                title=move || if online.get() { "Connected" } else { "Offline" }
+            ></span>
             <h1>"discopult"</h1>
-            <nav>{mode_button(Mode::Program, "Program")} {mode_button(Mode::Show, "Show")}</nav>
-            <span class="spacer"></span>
-            <div class="master">
-                "Master"
-                <Fader
-                    value=master
-                    on_change=Callback::new(move |v| {
-                        master.set(v);
-                        send(&ClientMsg::Master { level: v });
-                    })
-                    label="Master".to_string()
-                    title="Grand master: scales the whole output"
-                    horizontal=true
-                />
+            <nav aria-label="Mode">{mode_button(Mode::Program, "Program")} {mode_button(Mode::Show, "Show")}</nav>
+            // the current mode's own tools; everything else in the header is the same in every mode
+            <div class="mode-tools">
+                {move || match mode.get() {
+                    Mode::Program => {
+                        view! {
+                            <nav aria-label="View">
+                                {view_button(Programmer::Fixtures, "Fixtures")} {view_button(Programmer::Dmx, "DMX")}
+                            </nav>
+                            <button
+                                class="btn"
+                                title="All faders to 0; playing functions go on"
+                                on:click=move |_| send(&ClientMsg::Clear)
+                            >
+                                "Clear faders"
+                            </button>
+                        }
+                            .into_any()
+                    }
+                    Mode::Show => {
+                        view! {
+                            <button
+                                class="btn"
+                                class:primary=move || panel_editing.get()
+                                on:click=move |_| panel_editing.update(|e| *e = !*e)
+                            >
+                                {move || if panel_editing.get() { "Done" } else { "Edit panel" }}
+                            </button>
+                        }
+                            .into_any()
+                    }
+                }}
             </div>
-            <button
-                class="btn blackout"
-                class:active=move || blackout.get()
-                title="Output dark; press again for the same look"
-                aria-pressed=move || blackout.get().to_string()
-                on:click=move |_| {
-                    let on = !blackout.get_untracked();
-                    blackout.set(on);
-                    send(&ClientMsg::Blackout { on });
-                }
-            >
-                "Blackout"
-            </button>
-            <button class="btn" title="All faders to 0" on:click=move |_| send(&ClientMsg::Clear)>
-                "Clear"
-            </button>
-            <span class="status" class:online=move || online.get()>
-                {move || if online.get() { "online" } else { "offline – reload to reconnect" }}
-            </span>
-            <details class="menu" node_ref=menu>
-                <summary title="More">"⋯"</summary>
-                <div class="menu-items">
-                    <button class="btn" on:click=toggle_dmx>
-                        {move || if programmer.get() == Programmer::Dmx { "Fixture view" } else { "DMX view" }}
-                    </button>
+            <span class="spacer"></span>
+            // the whole output, in every mode
+            <div class="output-controls">
+                <div class="master">
+                    "Master"
+                    <Fader
+                        value=master
+                        on_change=Callback::new(move |v| {
+                            master.set(v);
+                            send(&ClientMsg::Master { level: v });
+                        })
+                        label="Master".to_string()
+                        title="Grand master: scales the whole output"
+                        horizontal=true
+                    />
                 </div>
-            </details>
+                <button
+                    class="btn blackout"
+                    class:active=move || blackout.get()
+                    title="Output dark; press again for the same look"
+                    aria-pressed=move || blackout.get().to_string()
+                    on:click=move |_| {
+                        let on = !blackout.get_untracked();
+                        blackout.set(on);
+                        send(&ClientMsg::Blackout { on });
+                    }
+                >
+                    "Blackout"
+                </button>
+            </div>
         </header>
         {move || match mode.get() {
             Mode::Program => {
@@ -302,7 +336,7 @@ fn App() -> impl IntoView {
                     .into_any()
             }
             Mode::Show => {
-                view! { <Show store=store.clone() /> }.into_any()
+                view! { <Show store=store.clone() editing=panel_editing /> }.into_any()
             }
         }}
     }
@@ -977,25 +1011,22 @@ const DEFAULT_COLOR: &str = "#f5a623";
 type WidgetChange = Box<dyn FnOnce(&mut Widget)>;
 
 /// Show mode: a panel of buttons, faders and solo groups to play functions live.
-/// "Edit panel" turns every widget into its settings; edits are saved right away.
+/// While `editing` ("Edit panel" in the header) every widget turns into its settings and a row to add widgets
+/// appears; edits are saved right away.
 #[component]
-fn Show(store: Store) -> impl IntoView {
+fn Show(store: Store, editing: RwSignal<bool>) -> impl IntoView {
     let Store { functions, levels, panel, .. } = store;
-    let editing = RwSignal::new(false);
     let first = move || functions.with_untracked(|f| f.first().map(|f| f.name().to_owned()).unwrap_or_default());
     let add = move |w: Widget| edit_widget(panel, 0, |p, _| p.push(w));
 
     view! {
         <main class="show">
-            <div class="show-bar">
-                <button class="btn" class:primary=move || editing.get() on:click=move |_| editing.update(|e| *e = !*e)>
-                    {move || if editing.get() { "Done" } else { "Edit panel" }}
-                </button>
-                {move || {
-                    editing
-                        .get()
-                        .then(|| {
-                            view! {
+            {move || {
+                editing
+                    .get()
+                    .then(|| {
+                        view! {
+                            <div class="show-bar">
                                 <button
                                     class="btn"
                                     on:click=move |_| add(Widget::Button {
@@ -1019,10 +1050,10 @@ fn Show(store: Store) -> impl IntoView {
                                 >
                                     "+ Solo group"
                                 </button>
-                            }
-                        })
-                }}
-            </div>
+                            </div>
+                        }
+                    })
+            }}
             <div class="panel">
                 {move || {
                     let editing = editing.get();

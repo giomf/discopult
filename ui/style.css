@@ -14,8 +14,13 @@ body { margin: 0; background: var(--bg); color: var(--fg); font: 14px system-ui,
 header { display: flex; align-items: center; gap: 1rem; padding: 0.5rem 16px; border-bottom: 1px solid var(--border); }
 .spacer { flex: 1; }
 h1 { margin: 0; font-size: 1.2rem; }
-.status { color: var(--bad); }
-.status.online { color: var(--good); }
+/* connection: a dot by the name; offline also gets the banner above the header */
+.status-dot { width: 10px; height: 10px; margin-right: -0.5rem; border-radius: 50%; background: var(--bad); }
+.status-dot.online { background: var(--good); }
+.offline { display: flex; align-items: center; justify-content: center; gap: 12px; padding: 6px 16px; background: var(--bad); color: #fff; font-weight: 600; }
+/* header: mode, then the mode's own tools; the output controls on the right are the same in every mode */
+.mode-tools { display: flex; align-items: center; gap: 8px; padding-left: 1rem; border-left: 1px solid var(--border); }
+.output-controls { display: flex; align-items: center; gap: 12px; }
 .desk {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(57px, 1fr)); /* 44px fader + padding + divider */
@@ -157,16 +162,6 @@ nav button.active { color: var(--fg); border-color: var(--accent); }
   .editor { flex-direction: column; }
   .editor-meta { flex-basis: auto; }
   .editor-body { padding: 8px 0 0; border-left: none; border-top: 1px solid var(--border); }
-}
-
-/* "⋯" menu (native <details>, no JS) */
-.menu { position: relative; }
-.menu summary { list-style: none; cursor: pointer; padding: 2px 8px; border: 1px solid var(--border); border-radius: 4px; }
-.menu summary::-webkit-details-marker { display: none; }
-.menu-items {
-  position: absolute; right: 0; top: calc(100% + 4px); z-index: 10;
-  display: flex; flex-direction: column; gap: 4px; padding: 6px;
-  background: var(--panel); border: 1px solid var(--border); border-radius: 6px; white-space: nowrap;
 }
 
 /* Show mode: a grid of widgets; buttons 1 tile, faders 1 wide and 2 high, solo groups a full row */
