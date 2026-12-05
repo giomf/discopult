@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
-use discopult_protocol::{Fixture, Function, UNIVERSE, Widget};
+use discopult_protocol::{Channel, ChannelKind, Fixture, Function, UNIVERSE, Widget};
 use serde::{Deserialize, Serialize};
 
 /// One fixture model, e.g. fixtures/marslite-led-8ch.toml.
@@ -14,7 +14,30 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 struct FixtureDef {
     name: String,
-    channels: Vec<String>,
+    /// `[[channel]]` entries in DMX order.
+    #[serde(rename = "channel", default)]
+    channels: Vec<Channel>,
+}
+
+/// A fixture file must describe channels the desk can use: at least one, unique names (scenes refer to them),
+/// and a colour as "#rrggbb".
+fn check_fixture(def: &FixtureDef) -> anyhow::Result<()> {
+    if def.channels.is_empty() {
+        bail!("no channels");
+    }
+    let mut seen = HashSet::new();
+    for c in &def.channels {
+        let what = format!("channel '{}'", c.name);
+        if !seen.insert(&c.name) {
+            bail!("{what} twice");
+        }
+        if let ChannelKind::Color { color } = &c.kind
+            && !(color.len() == 7 && color.starts_with('#') && color[1..].chars().all(|h| h.is_ascii_hexdigit()))
+        {
+            bail!("{what}: color must look like \"#ff0000\", not \"{color}\"");
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -83,7 +106,9 @@ pub fn load(data: &Path, name: Option<&str>) -> anyhow::Result<Loaded> {
 
     let mut defs = HashMap::new();
     for (id, path) in toml_files(&data.join("fixtures"))? {
-        defs.insert(id, parse::<FixtureDef>(&path)?);
+        let def: FixtureDef = parse(&path)?;
+        check_fixture(&def).with_context(|| path.display().to_string())?;
+        defs.insert(id, def);
     }
 
     let functions = project.function;
@@ -104,14 +129,6 @@ fn resolve_patch(defs: &HashMap<String, FixtureDef>, patch: Vec<PatchEntry>) -> 
         let Some(def) = defs.get(&entry.fixture) else {
             bail!("{what}: unknown fixture '{}' (no fixtures/{}.toml)", entry.fixture, entry.fixture);
         };
-        if def.channels.is_empty() {
-            bail!("{what}: fixture '{}' has no channels", entry.fixture);
-        }
-        // scenes address channels by name
-        let mut seen = HashSet::new();
-        if let Some(dup) = def.channels.iter().find(|c| !seen.insert(*c)) {
-            bail!("{what}: fixture '{}' has channel '{dup}' twice", entry.fixture);
-        }
         let last = usize::from(entry.address) + def.channels.len() - 1;
         if entry.address == 0 || last > UNIVERSE {
             bail!("{what}: needs channels {}-{last}, must be within 1-{UNIVERSE}", entry.address);
@@ -244,12 +261,15 @@ fn scene_table(scene: &discopult_protocol::SceneValues, fixtures: &[Fixture]) ->
     let mut values = Table::new();
     for fixture_name in order {
         let channels = &scene[fixture_name];
-        let patched: &[String] = fixtures.iter().find(|f| &f.name == fixture_name).map_or(&[], |f| &f.channels);
+        let patched: Vec<&str> = fixtures
+            .iter()
+            .find(|f| &f.name == fixture_name)
+            .map_or(Vec::new(), |f| f.channels.iter().map(|c| c.name.as_str()).collect());
         let mut line = InlineTable::new();
-        for name in patched.iter().filter(|c| channels.contains_key(*c)) {
-            line.insert(name.as_str(), i64::from(channels[name]).into());
+        for &name in patched.iter().filter(|c| channels.contains_key(**c)) {
+            line.insert(name, i64::from(channels[name]).into());
         }
-        for (name, &v) in channels.iter().filter(|(c, _)| !patched.contains(*c)) {
+        for (name, &v) in channels.iter().filter(|(c, _)| !patched.contains(&c.as_str())) {
             line.insert(name.as_str(), i64::from(v).into());
         }
         line.fmt();
@@ -263,9 +283,26 @@ mod tests {
     use super::*;
 
     fn defs() -> HashMap<String, FixtureDef> {
-        let def = |n: usize| FixtureDef { name: format!("{n}ch"), channels: (0..n).map(|i| format!("c{i}")).collect() };
-        let dup = FixtureDef { name: "dup".into(), channels: vec!["x".into(), "x".into()] };
-        HashMap::from([("four".into(), def(4)), ("empty".into(), def(0)), ("dup".into(), dup)])
+        let def = |n: usize| FixtureDef { name: format!("{n}ch"), channels: (0..n).map(|i| generic(&format!("c{i}"))).collect() };
+        HashMap::from([("four".into(), def(4))])
+    }
+
+    fn generic(name: &str) -> Channel {
+        Channel { name: name.into(), kind: ChannelKind::Generic, home: 0 }
+    }
+
+    /// The check's error for a fixture file with this text.
+    fn fixture_err(text: &str) -> String {
+        format!("{:#}", check_fixture(&toml::from_str(text).unwrap()).unwrap_err())
+    }
+
+    #[test]
+    fn rejects_bad_fixture_files() {
+        let ch = |extra: &str| format!("name = \"f\"\n[[channel]]\nname = \"a\"\n{extra}\n");
+        assert!(fixture_err("name = \"f\"").contains("no channels"));
+        assert!(fixture_err(&format!("{}[[channel]]\nname = \"a\"\ntype = \"strobe\"\n", ch("type = \"strobe\""))).contains("twice"));
+        assert!(fixture_err(&ch("type = \"color\"\ncolor = \"red\"")).contains("#ff0000"));
+        check_fixture(&toml::from_str(&ch("type = \"strobe\"\nhome = 0")).unwrap()).unwrap(); // and a good one
     }
 
     fn patch(entries: &[(&str, &str, u16)]) -> Vec<PatchEntry> {
@@ -293,8 +330,6 @@ mod tests {
         assert!(err(&[("a", "four", 510)]).contains("within 1-512"));
         assert!(err(&[("a", "four", 0)]).contains("within 1-512"));
         assert!(err(&[("a", "nope", 1)]).contains("unknown fixture"));
-        assert!(err(&[("a", "empty", 1)]).contains("no channels"));
-        assert!(err(&[("a", "dup", 1)]).contains("channel 'x' twice"));
         assert!(err(&[("a", "four", 1), ("a", "four", 9)]).contains("twice"));
     }
 

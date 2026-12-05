@@ -89,8 +89,47 @@ pub struct Fixture {
     pub model: String,
     /// First DMX channel, 1-based as printed on the fixture.
     pub address: u16,
-    /// Channel names in order; channel i is at DMX address `address + i`.
-    pub channels: Vec<String>,
+    /// Channels in order; channel i is at DMX address `address + i`.
+    pub channels: Vec<Channel>,
+}
+
+/// One channel of a fixture, as its fixture file describes it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Channel {
+    /// Unique in the fixture; scenes refer to the channel by it.
+    pub name: String,
+    #[serde(flatten)]
+    pub kind: ChannelKind,
+    /// What "Clear faders" sets it to, e.g. a strobe's "open".
+    #[serde(default)]
+    pub home: u8,
+}
+
+/// What a channel does, which decides how it behaves. Brightness channels (intensity, colour): the highest
+/// value wins, they fade, and master and blackout scale them. Switch channels (everything else): the most
+/// recent change wins and they snap to new values.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ChannelKind {
+    /// Dimmer.
+    Intensity,
+    /// An emitter of one colour, e.g. red, white, amber or UV.
+    Color {
+        /// CSS colour of the light it gives, "#rrggbb".
+        color: String,
+    },
+    Strobe,
+    /// Built-in programs, sound mode, macros, operating mode.
+    Effect,
+    /// Anything else, e.g. an effect speed.
+    Generic,
+}
+
+impl ChannelKind {
+    /// Brightness (highest wins, fades, scaled by master) as opposed to switch channels.
+    pub fn is_brightness(&self) -> bool {
+        matches!(self, ChannelKind::Intensity | ChannelKind::Color { .. })
+    }
 }
 
 /// Fixture name -> channel name -> value.

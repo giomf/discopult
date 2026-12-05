@@ -1,9 +1,9 @@
 //! Everything that changes while running: faders, functions and their levels, and the output merge.
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use discopult_protocol::{Fixture, Function, Levels, SceneValues, ServerMsg, Step, UNIVERSE, Widget};
+use discopult_protocol::{ChannelKind, Fixture, Function, Levels, SceneValues, ServerMsg, Step, UNIVERSE, Widget};
 
 pub struct Live {
     pub fixtures: Vec<Fixture>,
@@ -12,8 +12,17 @@ pub struct Live {
     pub levels: Levels,
     /// DMX values per scene, same order as `functions` (empty for other types); recomputed when functions change.
     layers: Vec<Vec<(usize, u8)>>,
-    /// Faders from before editing started; put back when editing ends.
-    before_edit: Option<[u8; UNIVERSE]>,
+    /// When each fader was last changed, for switch channels where the most recent change wins; None = never.
+    fader_since: [Option<Instant>; UNIVERSE],
+    /// Per DMX channel: a switch channel (strobe, effect, generic) rather than brightness; from the patch.
+    switch: [bool; UNIVERSE],
+    /// Per DMX channel: dimmed by the grand master. A fixture's dimmer if it has one, else its colours: scaling both
+    /// would dim twice (half master = a quarter of the light). Unpatched channels too.
+    mastered: [bool; UNIVERSE],
+    /// Per DMX channel: where "Clear faders" puts it; from the patch.
+    home: [u8; UNIVERSE],
+    /// Faders (and their change times) from before editing started; put back when editing ends.
+    before_edit: Option<([u8; UNIVERSE], [Option<Instant>; UNIVERSE])>,
     /// When each playing function went up from level 0; chasers run from there.
     started: HashMap<String, Instant>,
     /// Grand master, scales the whole output; 255 = full. Live only, like levels.
@@ -35,7 +44,7 @@ pub fn resolve(values: &SceneValues, fixtures: &[Fixture]) -> (Vec<(usize, u8)>,
             continue;
         };
         for (channel, &v) in channels {
-            match fixture.channels.iter().position(|c| c == channel) {
+            match fixture.channels.iter().position(|c| c.name == *channel) {
                 Some(i) => out.push((usize::from(fixture.address) - 1 + i, v)),
                 None => missing.push(format!("{fixture_name}/{channel}")),
             }
@@ -49,22 +58,42 @@ fn scale(v: u8, level: u8) -> u8 {
     ((u16::from(v) * u16::from(level) + 127) / 255) as u8
 }
 
-/// Output = faders, raised by every layer's values scaled by its level (HTP: highest wins).
-pub fn merge<'a>(faders: &[u8], layers: impl IntoIterator<Item = (&'a [(usize, u8)], u8)>) -> [u8; UNIVERSE] {
-    let mut out = [0; UNIVERSE];
-    let n = faders.len().min(UNIVERSE);
-    out[..n].copy_from_slice(&faders[..n]);
-    for (values, level) in layers {
-        if level == 0 {
-            continue;
-        }
-        for &(ch, v) in values {
-            if let Some(o) = out.get_mut(ch) {
-                *o = (*o).max(scale(v, level));
+/// Output of faders and playing functions. Brightness channels: the highest of the fader and every layer's value
+/// scaled by its level (HTP). Switch channels (`switch[ch]`): the value of whatever changed last, fader or layer
+/// (LTP), unscaled.
+pub fn merge(
+    faders: &[u8; UNIVERSE],
+    fader_since: &[Option<Instant>; UNIVERSE],
+    switch: &[bool; UNIVERSE],
+    layers: &[Layer],
+) -> [u8; UNIVERSE] {
+    let mut out = *faders;
+    let mut since = *fader_since;
+    for layer in layers {
+        for &(ch, v) in layer.values {
+            if ch >= UNIVERSE {
+                continue;
+            }
+            if !switch[ch] {
+                out[ch] = out[ch].max(scale(v, layer.level));
+            } else if let Some(t) = layer.since
+                && since[ch].is_none_or(|s| t >= s)
+            {
+                out[ch] = v;
+                since[ch] = Some(t);
             }
         }
     }
     out
+}
+
+/// What one playing function puts into the output.
+pub struct Layer<'a> {
+    pub values: &'a [(usize, u8)],
+    /// Scales its brightness channels; 255 = full.
+    pub level: u8,
+    /// When it took effect, for switch channels; None leaves them alone (a chaser step that isn't current).
+    pub since: Option<Instant>,
 }
 
 /// How much each step of a chaser shows, 0.0-1.0, `t` seconds after the chaser started; in step order.
@@ -90,6 +119,25 @@ pub fn step_envelopes(steps: &[Step], t: f64) -> Vec<f64> {
             env
         })
         .collect()
+}
+
+/// The step running `t` seconds after the chaser started, and when it began (seconds after the start). None if the
+/// loop takes no time.
+pub fn current_step(steps: &[Step], t: f64) -> Option<(usize, f64)> {
+    let cycle: f64 = steps.iter().map(|s| s.fade_in + s.hold).sum();
+    if cycle <= 0.0 {
+        return None;
+    }
+    let pos = t % cycle;
+    let mut start = 0.0;
+    for (i, s) in steps.iter().enumerate() {
+        let end = start + s.fade_in + s.hold;
+        if pos < end {
+            return Some((i, t - (pos - start)));
+        }
+        start = end;
+    }
+    None // only through rounding at the very end of the loop
 }
 
 /// One step `r` seconds after it began: ramp up, hold, ramp down, off.
@@ -121,12 +169,31 @@ pub fn check_steps(steps: &[Step]) -> Result<(), String> {
 
 impl Live {
     pub fn new(fixtures: Vec<Fixture>, functions: Vec<Function>) -> Self {
+        // unpatched channels count as brightness: in the DMX view they behave as before
+        let (mut switch, mut mastered, mut home) = ([false; UNIVERSE], [true; UNIVERSE], [0; UNIVERSE]);
+        for f in &fixtures {
+            let has_dimmer = f.channels.iter().any(|c| c.kind == ChannelKind::Intensity);
+            for (i, c) in f.channels.iter().enumerate() {
+                let ch = usize::from(f.address) - 1 + i; // in range: the patch was checked at startup
+                switch[ch] = !c.kind.is_brightness();
+                mastered[ch] = match c.kind {
+                    ChannelKind::Intensity => true,
+                    ChannelKind::Color { .. } => !has_dimmer,
+                    _ => false,
+                };
+                home[ch] = c.home;
+            }
+        }
         let mut live = Self {
             fixtures,
-            faders: [0; UNIVERSE],
+            faders: home,
             functions,
             levels: Levels::new(),
             layers: Vec::new(),
+            fader_since: [None; UNIVERSE],
+            switch,
+            mastered,
+            home,
             before_edit: None,
             started: HashMap::new(),
             master: 255,
@@ -164,42 +231,54 @@ impl Live {
             if level == 0 {
                 continue;
             }
+            let start = self.started.get(f.name()).copied().unwrap_or(now);
             match f {
-                Function::Scene { .. } => layers.push((scene.as_slice(), level)),
-                Function::Chaser { name, steps } => {
-                    let t = self.started.get(name).map_or(0.0, |s| now.saturating_duration_since(*s).as_secs_f64());
-                    for (step, env) in steps.iter().zip(step_envelopes(steps, t)) {
+                Function::Scene { .. } => layers.push(Layer { values: scene, level, since: Some(start) }),
+                Function::Chaser { steps, .. } => {
+                    let t = now.saturating_duration_since(start).as_secs_f64();
+                    // switch channels come from the current step only, from the moment it began: they snap
+                    let current = current_step(steps, t);
+                    for (i, (step, env)) in steps.iter().zip(step_envelopes(steps, t)).enumerate() {
                         // steps name scenes; anything else or a missing scene is skipped
-                        let i = self.functions.iter().position(|f| matches!(f, Function::Scene { name, .. } if *name == step.scene));
-                        if let Some(i) = i {
-                            layers.push((self.layers[i].as_slice(), (f64::from(level) * env).round() as u8));
-                        }
+                        let Some(s) = self.functions.iter().position(|f| matches!(f, Function::Scene { name, .. } if *name == step.scene))
+                        else {
+                            continue;
+                        };
+                        let since = current.filter(|(c, _)| *c == i).map(|(_, began)| start + Duration::from_secs_f64(began));
+                        layers.push(Layer { values: &self.layers[s], level: (f64::from(level) * env).round() as u8, since });
                     }
                 }
             }
         }
-        let mut out = merge(&self.faders, layers);
-        // shortcut: scales every channel, strobe and mode channels too; scale only intensity once fixtures mark it
-        let master = if self.blackout { 0 } else { self.master };
-        if master < 255 {
-            out.iter_mut().for_each(|v| *v = scale(*v, master));
+        let mut out = merge(&self.faders, &self.fader_since, &self.switch, &layers);
+        // switch channels are never touched (a strobe or mode scaled would change what it does). Blackout darkens every
+        // brightness channel, so nothing glows; the master dims through the dimmer where there is one
+        for ch in 0..UNIVERSE {
+            if self.blackout && !self.switch[ch] {
+                out[ch] = 0;
+            } else if self.mastered[ch] {
+                out[ch] = scale(out[ch], self.master);
+            }
         }
         out
     }
 
     /// False if `ch` is out of range.
     pub fn set(&mut self, ch: u16, v: u8) -> bool {
-        match self.faders.get_mut(usize::from(ch)) {
-            Some(slot) => {
-                *slot = v;
-                true
-            }
-            None => false,
+        let ch = usize::from(ch);
+        if ch >= UNIVERSE {
+            return false;
         }
+        self.faders[ch] = v;
+        self.fader_since[ch] = Some(Instant::now());
+        true
     }
 
+    /// Every fader to its home value (0 unless the fixture file says, e.g. a strobe's "open"); as a change,
+    /// so it also wins over switch channels that playing functions set before.
     pub fn clear(&mut self) {
-        self.faders = [0; UNIVERSE];
+        self.faders = self.home;
+        self.fader_since = [Some(Instant::now()); UNIVERSE];
     }
 
     /// Store the current fader values of the named fixtures (all their channels, zeros included)
@@ -212,7 +291,7 @@ impl Live {
         let mut values = SceneValues::new();
         for fixture in self.fixtures.iter().filter(|f| fixtures.contains(&f.name)) {
             let first = usize::from(fixture.address) - 1;
-            let channels = fixture.channels.iter().cloned().zip(self.faders[first..].iter().copied());
+            let channels = fixture.channels.iter().map(|c| c.name.clone()).zip(self.faders[first..].iter().copied());
             values.insert(fixture.name.clone(), channels.collect());
         }
         if values.is_empty() {
@@ -256,10 +335,12 @@ impl Live {
             Some(None) => return false,
             found => found.flatten(),
         };
-        self.before_edit.get_or_insert(self.faders);
+        self.before_edit.get_or_insert((self.faders, self.fader_since));
         let Some(i) = i else { return true };
+        let now = Instant::now();
         for &(ch, v) in &self.layers[i] {
             self.faders[ch] = v; // in range: the patch was checked at startup
+            self.fader_since[ch] = Some(now);
         }
         true
     }
@@ -267,8 +348,9 @@ impl Live {
     /// Faders back to before editing started. False if nothing was being edited.
     pub fn edit_end(&mut self) -> bool {
         match self.before_edit.take() {
-            Some(faders) => {
+            Some((faders, since)) => {
                 self.faders = faders;
+                self.fader_since = since;
                 true
             }
             None => false,
@@ -362,9 +444,20 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use discopult_protocol::Channel;
+
+    fn channel(name: &str, kind: ChannelKind) -> Channel {
+        Channel { name: name.into(), kind, home: 0 }
+    }
 
     fn led(name: &str, address: u16) -> Fixture {
-        Fixture { name: name.into(), model: "m".into(), address, channels: vec!["Dimmer".into(), "Red".into()] }
+        let red = ChannelKind::Color { color: "#ff0000".into() };
+        Fixture {
+            name: name.into(),
+            model: "m".into(),
+            address,
+            channels: vec![channel("Dimmer", ChannelKind::Intensity), channel("Red", red)],
+        }
     }
 
     fn live() -> Live {
@@ -397,13 +490,41 @@ mod tests {
         let red: &[(usize, u8)] = &[(0, 255), (1, 50), (2, 255)];
         let off: &[(usize, u8)] = &[(3, 255)];
 
-        let out = merge(&faders, [(red, 255), (off, 0)]);
+        let (never, brightness) = ([None; UNIVERSE], [false; UNIVERSE]);
+        let layer = |values, level| Layer { values, level, since: Some(Instant::now()) };
+
+        let out = merge(&faders, &never, &brightness, &[layer(red, 255), layer(off, 0)]);
         assert_eq!(&out[..4], &[255, 200, 255, 0]); // layer wins ch 0, fader wins ch 1, level 0 ignored
 
-        let out = merge(&faders, [(red, 128)]);
+        let out = merge(&faders, &never, &brightness, &[layer(red, 128)]);
         assert_eq!(&out[..3], &[128, 200, 128]); // 255 at level 128 = 128, still below the fader on ch 1
 
-        assert_eq!(merge(&faders, []), faders);
+        assert_eq!(merge(&faders, &never, &brightness, &[]), faders);
+    }
+
+    #[test]
+    fn merge_switch_channels_take_the_latest_change_unscaled() {
+        let t0 = Instant::now();
+        let at = |s: u64| Some(t0 + Duration::from_secs(s));
+        let mut switch = [false; UNIVERSE];
+        switch[0] = true;
+        let mut faders = [0u8; UNIVERSE];
+        faders[0] = 200;
+        let a: &[(usize, u8)] = &[(0, 10)];
+        let b: &[(usize, u8)] = &[(0, 20)];
+        let since = |fader| {
+            let mut s = [None; UNIVERSE];
+            s[0] = fader;
+            s
+        };
+        let merged = |fader, layers: &[Layer]| merge(&faders, &since(fader), &switch, layers)[0];
+
+        // the newest of fader and layers wins, whatever the order and the level (not scaled, not the highest)
+        assert_eq!(merged(at(0), &[Layer { values: a, level: 1, since: at(1) }, Layer { values: b, level: 255, since: at(2) }]), 20);
+        assert_eq!(merged(at(0), &[Layer { values: b, level: 255, since: at(2) }, Layer { values: a, level: 1, since: at(3) }]), 10);
+        assert_eq!(merged(at(5), &[Layer { values: a, level: 255, since: at(3) }]), 200); // fader moved later
+        assert_eq!(merged(None, &[Layer { values: a, level: 255, since: at(0) }]), 10); // a fader never moved loses
+        assert_eq!(merged(None, &[Layer { values: a, level: 255, since: None }]), 200); // not the current step
     }
 
     #[test]
@@ -527,12 +648,21 @@ mod tests {
         live.set(2, 100);
 
         live.master = 128;
-        assert_eq!(&live.output()[..3], &[100, 128, 50]); // faders and functions alike
+        // dimmers from faders and functions alike; the colour stays, the fixture's dimmer already halves it
+        assert_eq!(&live.output()[..3], &[100, 255, 50]);
         live.blackout = true;
-        assert_eq!(live.output(), [0; UNIVERSE]);
+        assert_eq!(live.output(), [0; UNIVERSE]); // colours too, so nothing glows
         live.blackout = false; // the same look comes back
-        assert_eq!(&live.output()[..3], &[100, 128, 50]);
+        assert_eq!(&live.output()[..3], &[100, 255, 50]);
         assert_eq!(live.faders[2], 100); // neither touched the faders
+
+        // a fixture without a dimmer is dimmed through its colours
+        let red = ChannelKind::Color { color: "#ff0000".into() };
+        let rgb = Fixture { name: "RGB".into(), model: "m".into(), address: 1, channels: vec![channel("Red", red)] };
+        let mut live = Live::new(vec![rgb], vec![]);
+        live.set(0, 200);
+        live.master = 128;
+        assert_eq!(live.output()[0], 100);
     }
 
     #[test]
@@ -568,5 +698,62 @@ mod tests {
         assert!(live.started.contains_key("warm red"));
         assert_eq!(live.output()[1], 200); // still playing under its new name
         live.rename("warm red", "warm red").unwrap(); // unchanged name is fine
+    }
+
+    #[test]
+    fn switch_channels_snap_skip_master_and_clear_to_home() {
+        // ch 0 Dimmer (brightness), ch 1 Strobe (switch, home 5)
+        let strobe = Channel { home: 5, ..channel("Strobe", ChannelKind::Strobe) };
+        let par = Fixture { name: "P".into(), model: "m".into(), address: 1, channels: vec![channel("Dimmer", ChannelKind::Intensity), strobe] };
+        let mut live = Live::new(vec![par], vec![]);
+        assert_eq!(live.faders[1], 5); // starts at home
+
+        live.set(0, 255);
+        live.set(1, 100);
+        live.record("fast", &["P".into()]).unwrap();
+        live.set(1, 0);
+        live.record("open", &["P".into()]).unwrap();
+        live.set(0, 0);
+
+        live.set_level("fast", 128);
+        let t0 = live.started["fast"];
+        let out = live.output_at(t0);
+        assert_eq!(&out[..2], &[128, 100]); // dimmer scaled by level, strobe not
+
+        live.set(1, 30); // moving the fader later wins
+        assert_eq!(live.output()[1], 30);
+        live.set_level("open", 255); // starting a scene later wins again
+        assert_eq!(live.output()[1], 0);
+
+        live.master = 128; // master dims brightness only
+        assert_eq!(&live.output()[..2], &[128, 0]);
+        live.blackout = true;
+        assert_eq!(&live.output()[..2], &[0, 0]);
+        live.blackout = false;
+        live.master = 255;
+
+        // a chaser: the strobe snaps to the current step's value as soon as the step begins, even while it fades in
+        live.set_level("fast", 0);
+        live.set_level("open", 0);
+        live.record_chaser("chase", vec![step("fast", 0.5, 0.5, 0.0), step("open", 0.5, 0.5, 0.0)]).unwrap();
+        live.set_level("chase", 255);
+        let t0 = live.started["chase"];
+        let at = |live: &Live, s: f64| live.output_at(t0 + Duration::from_secs_f64(s));
+        assert_eq!(at(&live, 0.1)[1], 100); // step 1 fading in: strobe already there
+        assert_eq!(at(&live, 1.1)[1], 0); // step 2 began at 1.0
+        assert_eq!(at(&live, 2.2)[1], 100); // looped
+
+        live.clear(); // home values, and as the latest change
+        assert_eq!(live.faders[1], 5);
+        assert_eq!(live.output()[1], 5);
+    }
+
+    #[test]
+    fn current_step_and_when_it_began() {
+        let steps = [step("a", 0.5, 0.5, 2.0), step("b", 0.0, 2.0, 0.0)];
+        assert_eq!(current_step(&steps, 0.2), Some((0, 0.0)));
+        assert_eq!(current_step(&steps, 1.5), Some((1, 1.0)));
+        assert_eq!(current_step(&steps, 3.2), Some((0, 3.0))); // second loop
+        assert_eq!(current_step(&[step("a", 0.0, 0.0, 1.0)], 1.0), None);
     }
 }

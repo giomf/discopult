@@ -78,6 +78,9 @@ h1 { margin: 0; font-size: 1.2rem; }
 .val::-webkit-outer-spin-button, .val::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
 .val:focus { outline: none; border-color: var(--accent); }
 .ch { color: var(--muted); font-size: 0.8rem; max-width: 64px; text-align: center; overflow-wrap: anywhere; }
+/* colour channels: cap stripe and label in the colour of the light (the label lightened, dark blue is unreadable) */
+.fader.tinted { --cap: linear-gradient(to bottom, #6a6a6a, #3a3a3a 45%, var(--tint) 45% 55%, #3a3a3a 55%, #262626); }
+.fader.tinted .ch { color: color-mix(in srgb, var(--tint) 65%, white); }
 nav { display: flex; gap: 4px; }
 nav button {
   background: none;

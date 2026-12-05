@@ -1,2 +1,16 @@
 name = "Generic RGB"
-channels = ["Red", "Green", "Blue"]
+
+[[channel]]
+name = "Red"
+type = "color"
+color = "#ff0000"
+
+[[channel]]
+name = "Green"
+type = "color"
+color = "#00ff00"
+
+[[channel]]
+name = "Blue"
+type = "color"
+color = "#0000ff"

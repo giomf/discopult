@@ -1,2 +1,21 @@
 name = "Generic RGBW"
-channels = ["Red", "Green", "Blue", "White"]
+
+[[channel]]
+name = "Red"
+type = "color"
+color = "#ff0000"
+
+[[channel]]
+name = "Green"
+type = "color"
+color = "#00ff00"
+
+[[channel]]
+name = "Blue"
+type = "color"
+color = "#0000ff"
+
+[[channel]]
+name = "White"
+type = "color"
+color = "#ffffff"

@@ -1,2 +1,40 @@
 name = "Marslite LED 8ch"
-channels = ["Dimmer", "Strobe", "Red", "Green", "Blue", "White", "Yellow", "Purple"]
+
+[[channel]]
+name = "Dimmer"
+type = "intensity"
+
+[[channel]]
+name = "Strobe"
+type = "strobe"
+
+[[channel]]
+name = "Red"
+type = "color"
+color = "#ff0000"
+
+[[channel]]
+name = "Green"
+type = "color"
+color = "#00ff00"
+
+[[channel]]
+name = "Blue"
+type = "color"
+color = "#0000ff"
+
+[[channel]]
+name = "White"
+type = "color"
+color = "#ffffff"
+
+[[channel]]
+name = "Yellow"
+type = "color"
+color = "#ffd000"
+
+# labelled "Purple" in some manuals; the LED is UV
+[[channel]]
+name = "UV"
+type = "color"
+color = "#6a00ff"

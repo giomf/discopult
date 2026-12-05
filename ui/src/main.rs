@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 
-use discopult_protocol::{ClientMsg, Fixture, Function, Levels, ServerMsg, SoloButton, Step, UNIVERSE, Widget};
+use discopult_protocol::{ChannelKind, ClientMsg, Fixture, Function, Levels, ServerMsg, SoloButton, Step, UNIVERSE, Widget};
 use leptos::callback::{Callable, Callback};
 use leptos::ev::{MouseEvent, PointerEvent};
 use leptos::prelude::*;
@@ -370,8 +370,13 @@ fn FixtureView(store: Store, edit: RwSignal<Option<Edit>>, output: RwSignal<Vec<
                         let faders = channels
                             .into_iter()
                             .enumerate()
-                            .filter_map(|(i, label)| {
+                            .filter_map(|(i, channel_def)| {
                                 let ch = first + i;
+                                let tint = match &channel_def.kind {
+                                    ChannelKind::Color { color } => Some(color.clone()),
+                                    _ => None,
+                                };
+                                let label = channel_def.name;
                                 chans.get(ch).map(|&value| {
                                     let set = channel(ch, value);
                                     let name = name.clone();
@@ -396,6 +401,7 @@ fn FixtureView(store: Store, edit: RwSignal<Option<Edit>>, output: RwSignal<Vec<
                                             label=label
                                             title=format!("DMX {}", ch + 1)
                                             output=output_of(output, ch)
+                                            tint=tint
                                         />
                                     }
                                 })
@@ -1466,10 +1472,14 @@ fn Fader(
     /// Lying fader with value and kill on the right, for lists; no visible label.
     #[prop(optional)]
     horizontal: bool,
+    /// The light a colour channel gives, "#rrggbb": cap stripe and label in that colour.
+    #[prop(default = None)]
+    tint: Option<String>,
 ) -> impl IntoView {
     let set = move |v: u8| on_change.run(v);
+    let style = tint.as_ref().map(|c| format!("--tint: {c}"));
     view! {
-        <div class="fader" class:h=horizontal>
+        <div class="fader" class:h=horizontal class:tinted=tint.is_some() style=style>
             <div class="track">
                 // scale marks every 25 % and the output bar, behind the native input;
                 // positions go through CSS variables so the stylesheet decides the direction

@@ -1,2 +1,5 @@
 name = "Generic Dimmer"
-channels = ["Dimmer"]
+
+[[channel]]
+name = "Dimmer"
+type = "intensity"
