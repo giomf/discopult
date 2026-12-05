@@ -135,6 +135,15 @@ fn apply(state: &AppState, from: u64, msg: ClientMsg) {
                 save(state);
             }
         }
+        ClientMsg::FunctionRename { from: old, to } => match live.rename(&old, &to) {
+            Ok(()) => {
+                broadcast(true, live.functions_msg());
+                broadcast(true, ServerMsg::Panel { widgets: live.panel.clone() });
+                drop(live);
+                save(state);
+            }
+            Err(e) => log::warn!("client {from}: {e}"),
+        },
     }
 }
 

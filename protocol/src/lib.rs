@@ -27,6 +27,8 @@ pub enum ClientMsg {
     /// Editing done (after the record on save): faders back to before EditStart.
     EditEnd,
     FunctionDelete { name: String },
+    /// Rename a function; chaser steps and panel widgets that use it follow.
+    FunctionRename { from: String, to: String },
     /// Grand master: scales the whole output, 255 = full.
     Master { level: u8 },
     /// Output dark while on; nothing else changes, so off brings the same look back.

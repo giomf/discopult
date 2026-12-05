@@ -116,7 +116,7 @@ fn connect(store: Store, online: RwSignal<bool>) {
 struct Edit {
     /// The stored function being changed; `None` while it is new.
     original: Option<String>,
-    /// Name to save under; fixed for an existing function.
+    /// Name to save under; a different one renames an existing function.
     name: String,
     draft: Draft,
 }
@@ -536,7 +536,8 @@ fn FunctionBar(store: Store, edit: RwSignal<Option<Edit>>) -> impl IntoView {
     }
 }
 
-/// The function being made or changed: type and name (only while new), type-specific controls, cancel and save.
+/// The function being made or changed: type (only while new), name (renames an existing one), type-specific
+/// controls, cancel and save.
 /// Both end the edit and the server puts the faders back to before it started.
 #[component]
 fn Editor(edit: RwSignal<Option<Edit>>, fixtures: RwSignal<Vec<Fixture>>, functions: RwSignal<Vec<Function>>) -> impl IntoView {
@@ -575,11 +576,17 @@ fn Editor(edit: RwSignal<Option<Edit>>, fixtures: RwSignal<Vec<Fixture>>, functi
         move |_: MouseEvent| {
             let Some(Edit { name, draft, .. }) = edit.get_untracked() else { return };
             let name = name.trim().to_owned();
+            let renamed = original.as_ref().filter(|o| **o != name);
             let taken = functions.with_untracked(|f| f.iter().find(|x| x.name() == name).map(Function::kind));
             match taken {
                 Some(k) if k != draft.kind() => return alert(&format!("'{name}' is already a {}.", k.to_lowercase())),
+                Some(_) if renamed.is_some() => return alert(&format!("'{name}' already exists.")),
                 Some(_) if original.is_none() && !confirm(&format!("Overwrite '{name}'?")) => return,
                 _ => {}
+            }
+            // rename first, so chaser steps and panel widgets follow, then store the new content under the new name
+            if let Some(old) = renamed {
+                send(&ClientMsg::FunctionRename { from: old.clone(), to: name.clone() });
             }
             send(&match draft {
                 Draft::Scene { fixtures } => ClientMsg::SceneRecord { name, fixtures: fixtures.into_iter().collect() },
@@ -594,7 +601,6 @@ fn Editor(edit: RwSignal<Option<Edit>>, fixtures: RwSignal<Vec<Fixture>>, functi
         edit.set(None);
     };
 
-    let fixed_name = original.is_some();
     view! {
         // left: the same for every type (what it is, its name, cancel/save), so switching type moves nothing there;
         // right, after a separator: what belongs to the type
@@ -625,12 +631,7 @@ fn Editor(edit: RwSignal<Option<Edit>>, fixtures: RwSignal<Vec<Fixture>>, functi
                 </div>
                 <label class="field">
                     <span>"Name"</span>
-                    <input
-                        type="text"
-                        prop:value=name
-                        disabled=fixed_name
-                        on:input=move |ev| set_name(event_target_value(&ev))
-                    />
+                    <input type="text" prop:value=name on:input=move |ev| set_name(event_target_value(&ev)) />
                 </label>
                 <div class="editor-actions">
                     <button class="btn" on:click=cancel>"Cancel"</button>

@@ -275,6 +275,47 @@ impl Live {
         }
     }
 
+    /// Rename function `from` to `to`, and everything that refers to it by name: chaser steps, panel widgets,
+    /// its level and a running chaser's start. Refused if `to` is empty or taken, or `from` doesn't exist.
+    pub fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
+        let to = to.trim();
+        if to.is_empty() {
+            return Err("name is empty".into());
+        }
+        if to != from && self.functions.iter().any(|f| f.name() == to) {
+            return Err(format!("'{to}' already exists"));
+        }
+        let Some(function) = self.functions.iter_mut().find(|f| f.name() == from) else {
+            return Err(format!("no function '{from}'"));
+        };
+        match function {
+            Function::Scene { name, .. } | Function::Chaser { name, .. } => *name = to.to_owned(),
+        }
+        let follow = |n: &mut String| {
+            if n == from {
+                *n = to.to_owned();
+            }
+        };
+        for f in &mut self.functions {
+            if let Function::Chaser { steps, .. } = f {
+                steps.iter_mut().for_each(|s| follow(&mut s.scene));
+            }
+        }
+        for w in &mut self.panel {
+            match w {
+                Widget::Button { function, .. } | Widget::Fader { function, .. } => follow(function),
+                Widget::Solo { buttons, .. } => buttons.iter_mut().for_each(|b| follow(&mut b.function)),
+            }
+        }
+        if let Some(level) = self.levels.remove(from) {
+            self.levels.insert(to.to_owned(), level);
+        }
+        if let Some(start) = self.started.remove(from) {
+            self.started.insert(to.to_owned(), start);
+        }
+        Ok(())
+    }
+
     /// False if there is no such function.
     pub fn delete(&mut self, name: &str) -> bool {
         let before = self.functions.len();
@@ -492,5 +533,40 @@ mod tests {
         live.blackout = false; // the same look comes back
         assert_eq!(&live.output()[..3], &[100, 128, 50]);
         assert_eq!(live.faders[2], 100); // neither touched the faders
+    }
+
+    #[test]
+    fn rename_takes_every_reference_along() {
+        let mut live = live();
+        live.set(1, 255);
+        live.record("red", &["A".into()]).unwrap();
+        live.record("blue", &["B".into()]).unwrap();
+        live.clear();
+        live.record_chaser("chase", vec![step("red", 0.0, 1.0, 0.0), step("blue", 0.0, 1.0, 0.0)]).unwrap();
+        live.panel = vec![
+            Widget::Button { label: String::new(), function: "red".into(), flash: false, color: String::new() },
+            Widget::Solo {
+                label: String::new(),
+                buttons: vec![discopult_protocol::SoloButton { label: String::new(), function: "red".into(), color: String::new() }],
+            },
+        ];
+        live.set_level("red", 200);
+
+        assert!(live.rename("red", "blue").is_err()); // taken
+        assert!(live.rename("red", " ").is_err());
+        assert!(live.rename("nope", "x").is_err());
+        live.rename("red", " warm red ").unwrap();
+
+        assert_eq!(live.functions[0].name(), "warm red");
+        let Function::Chaser { steps, .. } = &live.functions[2] else { panic!("not a chaser") };
+        assert_eq!(steps[0].scene, "warm red");
+        assert_eq!(steps[1].scene, "blue"); // others untouched
+        assert!(matches!(&live.panel[0], Widget::Button { function, .. } if function == "warm red"));
+        assert!(matches!(&live.panel[1], Widget::Solo { buttons, .. } if buttons[0].function == "warm red"));
+        assert_eq!(live.levels.get("warm red"), Some(&200));
+        assert!(!live.levels.contains_key("red"));
+        assert!(live.started.contains_key("warm red"));
+        assert_eq!(live.output()[1], 200); // still playing under its new name
+        live.rename("warm red", "warm red").unwrap(); // unchanged name is fine
     }
 }
