@@ -533,6 +533,18 @@ fn FunctionBar(store: Store, edit: RwSignal<Option<Edit>>) -> impl IntoView {
                 </button>
                 <span class="bar-summary">{summary}</span>
                 <button
+                    class="btn delete"
+                    title="Delete every function"
+                    disabled=move || editing.get() || functions.with(Vec::is_empty)
+                    on:click=move |_| {
+                        if confirm("Delete all functions?") {
+                            send(&ClientMsg::FunctionsClear);
+                        }
+                    }
+                >
+                    "Clear"
+                </button>
+                <button
                     class="btn"
                     title="New function"
                     aria-label="New function"

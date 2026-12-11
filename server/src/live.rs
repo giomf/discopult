@@ -408,6 +408,14 @@ impl Live {
         self.functions.len() != before
     }
 
+    /// Delete every function.
+    pub fn clear_functions(&mut self) {
+        self.functions.clear();
+        self.levels.clear();
+        self.started.clear();
+        self.relayer();
+    }
+
     /// False if there is no such function.
     pub fn set_level(&mut self, name: &str, level: u8) -> bool {
         if !self.functions.iter().any(|f| f.name() == name) {

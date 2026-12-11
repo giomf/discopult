@@ -135,6 +135,12 @@ fn apply(state: &AppState, from: u64, msg: ClientMsg) {
                 save(state);
             }
         }
+        ClientMsg::FunctionsClear => {
+            live.clear_functions();
+            broadcast(true, live.functions_msg());
+            drop(live);
+            save(state);
+        }
         ClientMsg::FunctionRename { from: old, to } => match live.rename(&old, &to) {
             Ok(()) => {
                 broadcast(true, live.functions_msg());

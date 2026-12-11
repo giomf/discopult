@@ -27,6 +27,8 @@ pub enum ClientMsg {
     /// Editing done (after the record on save): faders back to before EditStart.
     EditEnd,
     FunctionDelete { name: String },
+    /// Delete every function; Show widgets that use them stay and do nothing.
+    FunctionsClear,
     /// Rename a function; chaser steps and panel widgets that use it follow.
     FunctionRename { from: String, to: String },
     /// Grand master: scales the whole output, 255 = full.
