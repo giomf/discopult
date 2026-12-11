@@ -15,7 +15,7 @@ dev-ui:
     cd ui && trunk serve
 
 # Cross-build for the Pi (discobox), copy binary + fixtures/projects over and run it there; Ctrl-C stops it
-# QLC+ is paused meanwhile (it holds the UART) and the web port opened; both undone on exit
+# The web port is opened meanwhile and closed again on exit
 pi host="10.43.0.1" uart="/dev/ttyAMA0" port="8080" data="/var/lib/discopult":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -25,8 +25,8 @@ pi host="10.43.0.1" uart="/dev/ttyAMA0" port="8080" data="/var/lib/discopult":
     tar -c fixtures | ssh {{host}} "sudo mkdir -p {{data}} && sudo tar -x --no-same-owner -C {{data}}"
     tar -c projects | ssh {{host}} "sudo tar -x --no-same-owner --skip-old-files -C {{data}}"
     rule="nixos-fw -p tcp --dport {{port}} -j nixos-fw-accept"
-    ssh {{host}} "sudo systemctl stop qlcplus && sudo iptables -I $rule"
-    trap "ssh {{host}} 'sudo iptables -D $rule; sudo systemctl start qlcplus'" EXIT
+    ssh {{host}} "sudo iptables -I $rule"
+    trap "ssh {{host}} 'sudo iptables -D $rule'" EXIT
     # shortcut: runs as root because guif isn't in dialout on discobox; drop sudo once it is
     ssh -t {{host}} sudo env DISCOPULT_UART={{uart}} DISCOPULT_ADDR=0.0.0.0:{{port}} DISCOPULT_DATA={{data}} "$path/bin/discopult"
 
