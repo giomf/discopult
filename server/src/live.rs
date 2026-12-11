@@ -1,9 +1,11 @@
 //! Everything that changes while running: faders, functions and their levels, and the output merge.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
-use discopult_protocol::{ChannelKind, Fixture, Function, Levels, SceneValues, ServerMsg, Step, UNIVERSE, Widget};
+use discopult_protocol::{
+    ChannelKind, Direction, Fixture, Function, Levels, Pattern, SceneValues, ServerMsg, Step, UNIVERSE, Widget,
+};
 
 pub struct Live {
     pub fixtures: Vec<Fixture>,
@@ -167,6 +169,93 @@ pub fn check_steps(steps: &[Step]) -> Result<(), String> {
     Ok(())
 }
 
+/// Where the lit block of a pattern starts, position by position through one lap. Forward and backward wrap
+/// around the row; bounce stays inside it.
+fn block_starts(n: usize, lit: usize, direction: Direction) -> Vec<usize> {
+    match direction {
+        Direction::Forward => (0..n).collect(),
+        Direction::Backward => (0..n).rev().collect(),
+        Direction::Bounce => {
+            let last = n.saturating_sub(lit);
+            (0..=last).chain((1..last).rev()).collect()
+        }
+    }
+}
+
+/// What a pattern shows `t` seconds after it started: (fixture index, colour index, 0.0-1.0) for every fixture
+/// that is lit. Played like a chaser whose steps are the block's positions, lap after lap through the colours: each
+/// position fades in and holds; then it fades out and, `wait` after that began, the next position starts (0 = they
+/// cross over). A fixture in two positions in a row adds both up, so with a crossover of equal fades it stays full.
+pub fn pattern_spots(p: &Pattern, t: f64) -> Vec<(usize, usize, f64)> {
+    let (n, lit) = (p.fixtures.len(), usize::from(p.lit));
+    if n == 0 || p.colors.is_empty() {
+        return Vec::new();
+    }
+    let starts = block_starts(n, lit, p.direction);
+    // every position, then a step that lights nothing for the wait; the position's fade out runs on into it
+    let position = Step { scene: String::new(), fade_in: p.fade_in, hold: p.hold, fade_out: p.fade_out };
+    let wait = Step { scene: String::new(), fade_in: 0.0, hold: p.wait, fade_out: 0.0 };
+    let steps: Vec<Step> = (0..starts.len() * p.colors.len()).flat_map(|_| [position.clone(), wait.clone()]).collect();
+    let mut spots: BTreeMap<(usize, usize), f64> = BTreeMap::new();
+    for (k, env) in step_envelopes(&steps, t).into_iter().step_by(2).enumerate() {
+        if env <= 0.0 {
+            continue;
+        }
+        let (color, start) = (k / starts.len(), starts[k % starts.len()]);
+        for i in (start..start + lit.min(n)).map(|i| i % n) {
+            *spots.entry((i, color)).or_default() += env;
+        }
+    }
+    spots.into_iter().map(|((i, c), env)| (i, c, env.min(1.0))).collect()
+}
+
+/// A fixture in a pattern colour: its dimmers full, its colour channels as `mix` says (missing ones 0). Switch
+/// channels aren't touched.
+fn color_values(fixture: &Fixture, mix: &BTreeMap<String, u8>) -> Vec<(usize, u8)> {
+    let first = usize::from(fixture.address) - 1;
+    fixture
+        .channels
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| match c.kind {
+            ChannelKind::Intensity => Some((first + i, 255)),
+            ChannelKind::Color { .. } => Some((first + i, mix.get(&c.name).copied().unwrap_or(0))),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `from` turned `amount` (0.0-1.0) of the way into `to`, channel by channel.
+fn blend(from: &BTreeMap<String, u8>, to: &BTreeMap<String, u8>, amount: f64) -> BTreeMap<String, u8> {
+    from.keys()
+        .chain(to.keys())
+        .map(|name| {
+            let (a, b) = (from.get(name).copied().unwrap_or(0), to.get(name).copied().unwrap_or(0));
+            (name.clone(), (f64::from(a) + (f64::from(b) - f64::from(a)) * amount).round() as u8)
+        })
+        .collect()
+}
+
+/// A pattern the server can play; fixtures the patch doesn't have are skipped while it plays.
+pub fn check_pattern(p: &Pattern) -> Result<(), String> {
+    if p.fixtures.is_empty() {
+        return Err("no fixtures".into());
+    }
+    if p.colors.is_empty() {
+        return Err("no colours".into());
+    }
+    if p.lit == 0 || usize::from(p.lit) > p.fixtures.len() {
+        return Err(format!("lit must be 1 to {}", p.fixtures.len()));
+    }
+    if [p.fade_in, p.hold, p.fade_out, p.wait].iter().any(|t| !t.is_finite() || *t < 0.0) {
+        return Err("times must be 0 or more seconds".into());
+    }
+    if p.fade_in + p.hold + p.wait <= 0.0 {
+        return Err("fade in, hold and wait are all 0: the block would never stay anywhere".into());
+    }
+    Ok(())
+}
+
 impl Live {
     pub fn new(fixtures: Vec<Fixture>, functions: Vec<Function>) -> Self {
         // unpatched channels count as brightness: in the DMX view they behave as before
@@ -210,7 +299,7 @@ impl Live {
             .iter()
             .map(|f| match f {
                 Function::Scene { values, .. } => resolve(values, &self.fixtures).0,
-                Function::Chaser { .. } => Vec::new(),
+                Function::Chaser { .. } | Function::Pattern { .. } => Vec::new(),
             })
             .collect();
     }
@@ -225,6 +314,8 @@ impl Live {
     }
 
     fn output_at(&self, now: Instant) -> [u8; UNIVERSE] {
+        // patterns make their values per frame; they live here so the layers can borrow them
+        let mut made: Vec<(Vec<(usize, u8)>, u8)> = Vec::new();
         let mut layers = Vec::new();
         for (f, scene) in self.functions.iter().zip(&self.layers) {
             let level = self.level(f.name());
@@ -248,8 +339,36 @@ impl Live {
                         layers.push(Layer { values: &self.layers[s], level: (f64::from(level) * env).round() as u8, since });
                     }
                 }
+                Function::Pattern { pattern, .. } => {
+                    let t = now.saturating_duration_since(start).as_secs_f64();
+                    let spots = pattern_spots(pattern, t);
+                    // a fixture no longer in the patch is skipped
+                    let fixture = |i: usize| self.fixtures.iter().find(|f| f.name == pattern.fixtures[i]);
+                    match &pattern.background {
+                        None => {
+                            for (i, c, env) in spots {
+                                let Some(fixture) = fixture(i) else { continue };
+                                made.push((color_values(fixture, &pattern.colors[c].mix), (f64::from(level) * env).round() as u8));
+                            }
+                        }
+                        // every fixture of the row: the background, blended towards the strongest colour on it
+                        Some(background) => {
+                            for i in 0..pattern.fixtures.len() {
+                                let Some(fixture) = fixture(i) else { continue };
+                                let top = spots.iter().filter(|s| s.0 == i).max_by(|a, b| a.2.total_cmp(&b.2));
+                                let mix = match top {
+                                    Some(&(_, c, env)) => blend(&background.mix, &pattern.colors[c].mix, env),
+                                    None => background.mix.clone(),
+                                };
+                                made.push((color_values(fixture, &mix), level));
+                            }
+                        }
+                    }
+                }
             }
         }
+        // switch channels are left alone (since: None): a pattern only sets dimmers and colours
+        layers.extend(made.iter().map(|(values, level)| Layer { values, level: *level, since: None }));
         let mut out = merge(&self.faders, &self.fader_since, &self.switch, &layers);
         // switch channels are never touched (a strobe or mode scaled would change what it does). Blackout darkens every
         // brightness channel, so nothing glows; the master dims through the dimmer where there is one
@@ -314,6 +433,19 @@ impl Live {
         self.store(Function::Chaser { name: name.to_owned(), steps })
     }
 
+    /// Store pattern `name`, replacing a pattern of that name. Its fixtures must be patched.
+    pub fn record_pattern(&mut self, name: &str, pattern: Pattern) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("pattern name is empty".into());
+        }
+        check_pattern(&pattern).map_err(|e| format!("pattern '{name}': {e}"))?;
+        if let Some(f) = pattern.fixtures.iter().find(|n| !self.fixtures.iter().any(|f| f.name == **n)) {
+            return Err(format!("pattern '{name}': fixture '{f}' is not patched"));
+        }
+        self.store(Function::Pattern { name: name.to_owned(), pattern })
+    }
+
     /// Add `function`, or replace the one with its name if that is of the same type.
     fn store(&mut self, function: Function) -> Result<(), String> {
         match self.functions.iter_mut().find(|f| f.name() == function.name()) {
@@ -371,7 +503,9 @@ impl Live {
             return Err(format!("no function '{from}'"));
         };
         match function {
-            Function::Scene { name, .. } | Function::Chaser { name, .. } => *name = to.to_owned(),
+            Function::Scene { name, .. } | Function::Chaser { name, .. } | Function::Pattern { name, .. } => {
+                *name = to.to_owned()
+            }
         }
         let follow = |n: &mut String| {
             if n == from {
@@ -754,6 +888,135 @@ mod tests {
         live.clear(); // home values, and as the latest change
         assert_eq!(live.faders[1], 5);
         assert_eq!(live.output()[1], 5);
+    }
+
+    fn pattern(n: usize, lit: u16, fade: f64, direction: Direction) -> Pattern {
+        let color = |c: &str| discopult_protocol::PatternColor { mix: [(c.into(), 255)].into() };
+        Pattern {
+            fixtures: (0..n).map(|i| format!("F{i}")).collect(),
+            colors: vec![color("Red"), color("Blue")],
+            lit,
+            fade_in: fade,
+            hold: 1.0 - fade,
+            wait: 0.0,
+            fade_out: fade,
+            direction,
+            background: None,
+        }
+    }
+
+    /// The lit (fixture, colour) pairs at full `t` seconds in.
+    fn lit_at(p: &Pattern, t: f64) -> Vec<(usize, usize)> {
+        pattern_spots(p, t).into_iter().filter(|s| s.2 == 1.0).map(|(i, c, _)| (i, c)).collect()
+    }
+
+    #[test]
+    fn pattern_chases_in_every_direction_with_a_colour_per_lap() {
+        let p = pattern(3, 1, 0.0, Direction::Forward);
+        let run: Vec<_> = (0..7).map(|t| lit_at(&p, t as f64 + 0.5)).collect();
+        assert_eq!(run, [[(0, 0)], [(1, 0)], [(2, 0)], [(0, 1)], [(1, 1)], [(2, 1)], [(0, 0)]]); // red lap, blue lap, again
+
+        let p = pattern(3, 1, 0.0, Direction::Backward);
+        assert_eq!(lit_at(&p, 0.5), [(2, 0)]);
+        assert_eq!(lit_at(&p, 2.5), [(0, 0)]);
+
+        // bounce: 0 1 2 1, then the next colour; the block stays inside the row
+        let p = pattern(3, 1, 0.0, Direction::Bounce);
+        let run: Vec<_> = (0..5).map(|t| lit_at(&p, t as f64 + 0.5)).collect();
+        assert_eq!(run, [[(0, 0)], [(1, 0)], [(2, 0)], [(1, 0)], [(0, 1)]]);
+        let p = pattern(4, 2, 0.0, Direction::Bounce);
+        let run: Vec<_> = (0..5).map(|t| lit_at(&p, t as f64 + 0.5)).collect();
+        assert_eq!(run, [[(0, 0), (1, 0)], [(1, 0), (2, 0)], [(2, 0), (3, 0)], [(1, 0), (2, 0)], [(0, 1), (1, 1)]]);
+
+        // forward with a wider block wraps around the end
+        let p = pattern(3, 2, 0.0, Direction::Forward);
+        assert_eq!(lit_at(&p, 2.5), [(0, 0), (2, 0)]);
+    }
+
+    #[test]
+    fn pattern_waits_between_positions() {
+        // 4 lamps: each fades in 1 s, holds 1 s, fades out 1 s; the next starts 11 s after the fade out began, so
+        // after 10 s with nothing lit
+        let p = Pattern { fade_in: 1.0, hold: 1.0, fade_out: 1.0, wait: 11.0, ..pattern(4, 1, 0.0, Direction::Forward) };
+        assert_eq!(pattern_spots(&p, 0.5), [(0, 0, 0.5)]); // F0 coming up
+        assert_eq!(pattern_spots(&p, 1.5), [(0, 0, 1.0)]); // holding
+        assert_eq!(pattern_spots(&p, 2.5), [(0, 0, 0.5)]); // going down
+        assert!(pattern_spots(&p, 3.5).is_empty()); // the pause
+        assert!(pattern_spots(&p, 12.9).is_empty());
+        assert_eq!(pattern_spots(&p, 13.5), [(1, 0, 0.5)]); // F1 comes up
+
+        // wait = fade out: one right after the other, no pause and no overlap
+        let p = Pattern { wait: 1.0, ..p };
+        assert_eq!(pattern_spots(&p, 2.5), [(0, 0, 0.5)]);
+        assert_eq!(pattern_spots(&p, 3.5), [(1, 0, 0.5)]);
+    }
+
+    #[test]
+    fn pattern_moves_with_a_crossover_then_holds() {
+        // 5 fixtures, 1 s per position: fade in and out 0.5 s, then hold 0.5 s
+        let p = pattern(5, 1, 0.5, Direction::Forward);
+        assert_eq!(pattern_spots(&p, 0.75), [(0, 0, 1.0)]); // F0 holds
+        assert_eq!(pattern_spots(&p, 1.25), [(0, 0, 0.5), (1, 0, 0.5)]); // F0 goes while F1 comes, at the same time
+        assert_eq!(pattern_spots(&p, 1.75), [(1, 0, 1.0)]); // F1 holds
+
+        // a comet: hard front, a tail over two positions
+        let comet = Pattern { fade_out: 2.0, ..pattern(5, 1, 0.0, Direction::Forward) };
+        assert_eq!(pattern_spots(&comet, 2.5), [(0, 0, 0.25), (1, 0, 0.75), (2, 0, 1.0)]);
+        // the tail runs on across the loop end (blue F4 into red F0), but not into the first loop
+        assert_eq!(pattern_spots(&comet, 0.5), [(0, 0, 1.0)]);
+        assert!(pattern_spots(&comet, 10.5).contains(&(4, 1, 0.75)));
+
+        // F1 is in two positions in a row: going out of one and into the next adds up, it stays full
+        let p = pattern(3, 2, 0.5, Direction::Forward);
+        assert!(pattern_spots(&p, 1.25).contains(&(1, 0, 1.0)));
+        assert!(pattern_spots(&pattern(0, 1, 0.0, Direction::Forward), 1.0).is_empty()); // nothing to run: dark
+    }
+
+    #[test]
+    fn pattern_records_checks_and_plays_colours_by_channel_name() {
+        // A: Dimmer, Red (ch 0-1); B: Dimmer, Red (ch 2-3); a strobe-only fixture would be left alone
+        let mut live = live();
+        let mut p = pattern(2, 1, 0.0, Direction::Forward);
+        p.fixtures = vec!["A".into(), "B".into()];
+        p.colors[0].mix.insert("UV".into(), 255); // a colour the fixtures don't have: ignored
+
+        assert!(live.record_pattern(" ", p.clone()).is_err());
+        assert!(live.record_pattern("run", Pattern { fixtures: vec!["nope".into()], ..p.clone() }).is_err());
+        assert!(live.record_pattern("run", Pattern { lit: 3, ..p.clone() }).is_err());
+        assert!(live.record_pattern("run", Pattern { hold: 0.0, ..p.clone() }).is_err()); // never stays anywhere
+        assert!(live.record_pattern("run", Pattern { colors: vec![], ..p.clone() }).is_err());
+        live.record_pattern(" run ", p).unwrap();
+        assert_eq!(live.functions[0].kind(), "Pattern");
+
+        live.set_level("run", 255);
+        let t0 = live.started["run"];
+        let at = |live: &Live, s: f64| live.output_at(t0 + Duration::from_secs_f64(s));
+        assert_eq!(&at(&live, 0.5)[..4], &[255, 255, 0, 0]); // A red: dimmer full, red from the mix
+        assert_eq!(&at(&live, 1.5)[..4], &[0, 0, 255, 255]); // B
+        assert_eq!(&at(&live, 2.5)[..4], &[255, 0, 0, 0]); // blue lap: these fixtures have no Blue, dimmer only
+        live.set_level("run", 128);
+        assert_eq!(&at(&live, 0.5)[..2], &[128, 128]); // the level scales it
+
+        live.rename("run", "chase").unwrap();
+        assert_eq!(live.functions[0].name(), "chase");
+    }
+
+    #[test]
+    fn pattern_background_fills_the_rest_and_blends_while_fading() {
+        // A: Dimmer, Red (ch 0-1); B: Dimmer, Red (ch 2-3). Colour: Red 255 over a background of Red 55
+        let mut live = live();
+        let mut p = pattern(2, 1, 0.5, Direction::Forward);
+        p.fixtures = vec!["A".into(), "B".into()];
+        p.background = Some(discopult_protocol::PatternColor { mix: [("Red".into(), 55)].into() });
+        live.record_pattern("run", p).unwrap();
+        live.set_level("run", 255);
+        let t0 = live.started["run"];
+        let at = |live: &Live, s: f64| live.output_at(t0 + Duration::from_secs_f64(s));
+
+        assert_eq!(&at(&live, 0.75)[..4], &[255, 255, 255, 55]); // A holds the colour, B the background (dimmer full)
+        assert_eq!(&at(&live, 1.25)[..4], &[255, 155, 255, 155]); // crossing over: both half way between the two
+        live.set_level("run", 0);
+        assert_eq!(&at(&live, 0.75)[..4], &[0, 0, 0, 0]); // off: the background goes too
     }
 
     #[test]

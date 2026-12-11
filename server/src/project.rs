@@ -180,6 +180,14 @@ fn check_functions(functions: &[Function], fixtures: &[Fixture]) -> anyhow::Resu
                     log::warn!("chaser '{name}': no such scenes, steps skipped: {}", missing.join(", "));
                 }
             }
+            Function::Pattern { pattern, .. } => {
+                crate::live::check_pattern(pattern).map_err(|e| anyhow::anyhow!("pattern '{name}': {e}"))?;
+                let missing: Vec<&str> =
+                    pattern.fixtures.iter().map(String::as_str).filter(|n| !fixtures.iter().any(|f| f.name == *n)).collect();
+                if !missing.is_empty() {
+                    log::warn!("pattern '{name}': not in the patch, skipped: {}", missing.join(", "));
+                }
+            }
         }
     }
     Ok(())
@@ -214,6 +222,7 @@ pub fn save(path: &Path, functions: &[Function], panel: &[Widget], fixtures: &[F
                 }
                 table.insert("steps", Item::ArrayOfTables(list))
             }
+            Function::Pattern { pattern, .. } => table.insert("pattern", Item::Table(pattern_table(pattern))),
         };
         list.push(table);
     }
@@ -248,6 +257,35 @@ pub fn save(path: &Path, functions: &[Function], panel: &[Widget], fixtures: &[F
 fn serde_type(function: &Function) -> String {
     let json = serde_json::to_value(function).expect("Function serializes");
     json["type"].as_str().expect("internally tagged").to_owned()
+}
+
+/// `[function.pattern]` with its settings, then `[function.pattern.background]` if it has one and one
+/// `[[function.pattern.colors]]` per colour, each with its mix on one line.
+fn pattern_table(p: &discopult_protocol::Pattern) -> toml_edit::Table {
+    use toml_edit::{Array, ArrayOfTables, InlineTable, Item, Table, value};
+
+    let ms = |t: f64| (t * 1000.0).round() / 1000.0;
+    let color_table = |c: &discopult_protocol::PatternColor| {
+        let mut color = Table::new();
+        let mut mix: InlineTable = c.mix.iter().map(|(k, &v)| (k.as_str(), i64::from(v))).collect();
+        mix.fmt();
+        color.insert("mix", value(mix));
+        color
+    };
+    let mut table = Table::new();
+    table.insert("fixtures", value(p.fixtures.iter().map(String::as_str).collect::<Array>()));
+    table.insert("lit", value(i64::from(p.lit)));
+    table.insert("fade_in", value(ms(p.fade_in)));
+    table.insert("hold", value(ms(p.hold)));
+    table.insert("fade_out", value(ms(p.fade_out)));
+    table.insert("wait", value(ms(p.wait)));
+    let direction = serde_json::to_value(p.direction).expect("Direction serializes");
+    table.insert("direction", value(direction.as_str().expect("unit variant")));
+    if let Some(background) = &p.background {
+        table.insert("background", Item::Table(color_table(background)));
+    }
+    table.insert("colors", Item::ArrayOfTables(p.colors.iter().map(color_table).collect::<ArrayOfTables>()));
+    table
 }
 
 /// `"LED 1" = { Dimmer = 255, Red = 255 }` lines: fixtures and channels in patch order,
@@ -355,7 +393,20 @@ mod tests {
         let scene = Function::Scene { name: "Red wash".into(), values };
         let step = discopult_protocol::Step { scene: "Red wash".into(), fade_in: 0.1, hold: 1.0, fade_out: 0.0 };
         let chaser = Function::Chaser { name: "Chase".into(), steps: vec![step] };
-        let functions = [scene, chaser];
+        let red = discopult_protocol::PatternColor { mix: [("Red".into(), 255), ("UV".into(), 40)].into() };
+        let pattern = discopult_protocol::Pattern {
+            fixtures: vec!["LED 1".into()],
+            colors: vec![red],
+            lit: 1,
+            hold: 0.25,
+            wait: 3.0,
+            fade_in: 0.1,
+            fade_out: 0.5,
+            direction: discopult_protocol::Direction::Bounce,
+            background: Some(discopult_protocol::PatternColor { mix: [("Blue".into(), 60)].into() }),
+        };
+        let pattern = Function::Pattern { name: "Run".into(), pattern };
+        let functions = [scene, chaser, pattern];
         let panel = [
             Widget::Button { label: String::new(), function: "Red wash".into(), flash: true, color: "#ff0000".into() },
             Widget::Fader { label: "Wash".into(), function: "Red wash".into() },
@@ -372,6 +423,10 @@ mod tests {
         assert!(text.contains(r#""LED 1" = { c0 = 9, c2 = 255 }"#), "unexpected scene format:\n{text}");
         let project: Project = parse(&path).unwrap();
         assert!(text.contains("[[function.steps]]\nscene = \"Red wash\"\nfade_in = 0.1\nhold = 1.0\nfade_out = 0.0"), "unexpected chaser format:\n{text}");
+        assert!(
+            text.contains("[function.pattern]\nfixtures = [\"LED 1\"]\nlit = 1\nfade_in = 0.1\nhold = 0.25\nfade_out = 0.5\nwait = 3.0\ndirection = \"bounce\"\n\n[function.pattern.background]\nmix = { Blue = 60 }\n\n[[function.pattern.colors]]\nmix = { Red = 255, UV = 40 }"),
+            "unexpected pattern format:\n{text}"
+        );
         assert_eq!(project.function, functions);
         assert_eq!(project.widget, panel);
         assert!(text.find("[[function]]") < text.find("[[widget]]"), "widgets must come last:\n{text}");

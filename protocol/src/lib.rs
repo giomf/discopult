@@ -19,6 +19,8 @@ pub enum ClientMsg {
     SceneRecord { name: String, fixtures: Vec<String> },
     /// Store a chaser; overwrites a chaser of that name.
     ChaserRecord { name: String, steps: Vec<Step> },
+    /// Store a pattern; overwrites a pattern of that name.
+    PatternRecord { name: String, pattern: Pattern },
     /// Any function: how strongly it plays, 0 = off.
     FunctionLevel { name: String, level: u8 },
     /// Start editing: the faders are remembered, then an existing function's values go onto them (None: a new
@@ -154,12 +156,14 @@ pub enum Function {
         #[serde(default)]
         steps: Vec<Step>,
     },
+    /// A moving pattern over a row of fixtures.
+    Pattern { name: String, pattern: Pattern },
 }
 
 impl Function {
     pub fn name(&self) -> &str {
         match self {
-            Function::Scene { name, .. } | Function::Chaser { name, .. } => name,
+            Function::Scene { name, .. } | Function::Chaser { name, .. } | Function::Pattern { name, .. } => name,
         }
     }
 
@@ -168,6 +172,7 @@ impl Function {
         match self {
             Function::Scene { .. } => "Scene",
             Function::Chaser { .. } => "Chaser",
+            Function::Pattern { .. } => "Pattern",
         }
     }
 }
@@ -185,6 +190,49 @@ pub struct Step {
     pub hold: f64,
     #[serde(default)]
     pub fade_out: f64,
+}
+
+/// A block of `lit` neighbouring fixtures running along `fixtures`, each lap in the next colour. At each position it
+/// fades in, holds and fades out; `wait` after it started fading out, the next position starts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pattern {
+    /// The row, in order.
+    pub fixtures: Vec<String>,
+    /// One per lap, in turn.
+    pub colors: Vec<PatternColor>,
+    pub lit: u16,
+    /// Seconds a position comes up; 0 = hard.
+    pub fade_in: f64,
+    /// Seconds it then stays full.
+    pub hold: f64,
+    /// Seconds it then takes to go down; 0 = hard.
+    pub fade_out: f64,
+    /// Seconds from when a position starts going down until the next one starts coming up: 0 = they cross over,
+    /// `fade_out` = one right after the other, more = a pause with only the background in between.
+    pub wait: f64,
+    pub direction: Direction,
+    /// What the fixtures of the row show where the block isn't; fades blend between the two. None: dark there.
+    #[serde(default)]
+    pub background: Option<PatternColor>,
+}
+
+/// A colour that fits any fixture: colour-channel name -> value, e.g. {"Red": 255, "UV": 128}. A fixture shows the
+/// channels it has; missing ones are off.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PatternColor {
+    pub mix: BTreeMap<String, u8>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    #[default]
+    Forward,
+    Backward,
+    /// There and back, staying inside the row.
+    Bounce,
 }
 
 /// Function name -> level 0-255. Missing means 0 (off).

@@ -94,14 +94,7 @@ nav button {
 nav button.active { color: var(--fg); border-color: var(--accent); }
 .fixtures { display: flex; flex-wrap: wrap; gap: 16px; padding: 8px 16px; }
 .fixture { background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 8px 12px; }
-.fixture.selected { border-color: var(--accent); }
-/* the fixture name is the select button */
-.fixture-head:disabled { cursor: default; }
-.fixture-head {
-  display: block; margin: 0 0 8px; padding: 0; background: none; border: none; color: var(--fg);
-  font: inherit; font-size: 1rem; font-weight: 600; text-align: left; cursor: pointer;
-}
-.fixture.selected .fixture-head::before { content: "✓ "; color: var(--accent); }
+.fixture-head { margin: 0 0 8px; font-size: 1rem; font-weight: 600; }
 .fixture small { color: var(--muted); font-weight: normal; margin-left: 0.5em; }
 .faders { display: flex; }
 /* divider between neighbouring faders */
@@ -119,26 +112,63 @@ nav button.active { color: var(--fg); border-color: var(--accent); }
 .hint { margin: 0; color: var(--muted); font-size: 0.8rem; }
 .link { background: none; border: none; padding: 0; color: var(--accent); font: inherit; cursor: pointer; }
 
-/* Program mode: fixtures/DMX faders with the function bar under them (the editor takes the bar while editing) */
+/* Program mode: fixtures, DMX or functions view with the function bar under them */
 .program { display: flex; align-items: flex-start; }
 /* at least the window high (minus the header), so the function bar sits at the bottom even with few fixtures */
 .programmer { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: calc(100vh - 50px); }
 .programmer > main { flex: 1; }
 .icon { background: none; border: none; color: var(--muted); font: inherit; cursor: pointer; padding: 2px 4px; }
 .icon:hover { color: var(--bad); }
-/* editor in the function bar: left the same for every type (what it is, name, cancel/save), then a separator,
-   right what belongs to the type; switching type only changes the right */
-.editor { display: flex; align-items: stretch; gap: 16px; overflow-y: auto; padding: 8px 12px; border: 1px solid var(--accent); border-radius: 6px; }
-.editor-meta { flex: 0 0 240px; display: flex; flex-direction: column; gap: 10px; }
-.editor-title { display: flex; align-items: center; gap: 10px; }
-.editor-title nav button { padding: 2px 10px; }
-/* a labelled control: small grey label above it */
-.field { display: flex; flex-direction: column; gap: 4px; }
-.field > span { color: var(--muted); font-size: 0.8rem; }
-.editor-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; padding-left: 16px; border-left: 1px solid var(--border); }
-/* cancel/save at the bottom of the left side */
-.editor-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: auto; }
-/* heading of the right side: what it shows, how many, its actions */
+/* Functions view: the list on the left, the editor beside it; stacked on narrow screens */
+.functions-view { display: grid; grid-template-columns: 220px minmax(0, 1fr); align-items: start; gap: 16px; padding: 8px 16px; }
+.function-list { display: flex; flex-direction: column; gap: 4px; }
+.function-list > .btn { margin-bottom: 4px; }
+.function-item {
+  position: relative; overflow: hidden; display: flex; align-items: center; gap: 6px; padding: 6px 8px 8px; text-align: left;
+  background: var(--panel); color: var(--fg); border: 1px solid var(--border); border-radius: 4px; font: inherit; cursor: pointer;
+}
+.function-item.current { border-color: var(--accent); }
+.item-text { display: flex; flex-direction: column; min-width: 0; }
+.item-text small { color: var(--muted); font-size: 0.75rem; }
+/* how strongly it plays, as a bar along the bottom edge; 0 = none */
+.function-item::after { content: ""; position: absolute; left: 0; bottom: 0; height: 3px; width: var(--l, 0%); background: var(--accent); }
+.editor-empty { padding: 12px 0; }
+@media (max-width: 800px) {
+  .functions-view { grid-template-columns: minmax(0, 1fr); }
+}
+/* editor: a header (what it is, cancel/save) pinned while the page scrolls, then labelled sections: the label left,
+   its controls right; stacked on narrow screens */
+.editor { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.editor-head {
+  position: sticky; top: 0; z-index: 4; display: flex; align-items: center; gap: 8px;
+  padding: 8px 0; background: var(--bg); border-bottom: 1px solid var(--accent);
+}
+.editor-head h2 { font-size: 1rem; overflow-wrap: anywhere; }
+.editor-body { min-width: 0; display: flex; flex-direction: column; gap: 14px; }
+.ed-section { display: grid; grid-template-columns: 110px minmax(0, 1fr); align-items: start; gap: 12px; }
+.ed-section > h3 {
+  margin: 6px 0 0; color: var(--muted); font-size: 0.75rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em;
+}
+.ed-content { min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+nav.ed-content, .ed-content.pattern-settings { flex-direction: row; flex-wrap: wrap; }
+.ed-content.pattern-settings { align-items: center; gap: 6px 16px; }
+@media (max-width: 800px) {
+  .ed-section { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  .ed-section > h3 { margin: 0; }
+}
+/* fixtures of a scene or pattern: chips, then "+ Fixture", which opens the chooser of the ones not in yet */
+.chip-add { border-style: dashed; color: var(--accent); font: inherit; cursor: pointer; padding: 3px 10px; }
+.chooser { display: flex; flex-direction: column; gap: 8px; padding: 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel); }
+.chooser .side-head { align-items: center; }
+.picker { display: flex; flex-wrap: wrap; gap: 6px; }
+.pick {
+  display: inline-flex; align-items: center; min-height: 36px; padding: 4px 12px;
+  background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; font: inherit; cursor: pointer;
+}
+.pick:hover { border-color: var(--accent); }
+/* the scene's own fader groups, inside the editor */
+.scene-faders { padding: 0; }
+/* a heading row: what it shows, its actions on the right (the fixture chooser) */
 .side-head { display: flex; align-items: baseline; gap: 8px; }
 .side-head h3 { margin: 0; font-size: 0.9rem; }
 .count { color: var(--muted); font-variant-numeric: tabular-nums; }
@@ -160,12 +190,21 @@ nav button.active { color: var(--fg); border-color: var(--accent); }
   width: 100%; padding: 6px 8px; font: inherit;
   background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 4px;
 }
-/* narrow screens: the editor's two sides stacked, the separator on top of the right one */
-@media (max-width: 800px) {
-  .editor { flex-direction: column; }
-  .editor-meta { flex-basis: auto; }
-  .editor-body { padding: 8px 0 0; border-left: none; border-top: 1px solid var(--border); }
+/* pattern editor: settings in a row, colour cards with a swatch and a slider per
+   colour channel tinted in its light */
+.pattern-settings { display: flex; flex-wrap: wrap; gap: 6px 16px; color: var(--muted); font-size: 0.85rem; }
+.pattern-settings label { display: flex; align-items: center; gap: 6px; }
+.pattern-settings input, .pattern-settings select {
+  padding: 2px 4px; font: inherit; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 4px;
 }
+.pattern-settings input { width: 60px; }
+.pattern-settings input:focus, .pattern-settings select:focus { outline: none; border-color: var(--accent); }
+.swatch { width: 18px; height: 18px; border-radius: 50%; border: 1px solid var(--border); }
+.emitters { display: flex; flex-direction: column; gap: 2px; font-size: 0.8rem; color: var(--muted); }
+.emitter { display: grid; grid-template-columns: 4.5em 1fr 2.2em; align-items: center; gap: 4px; }
+.emitter span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.emitter input { width: 100%; min-width: 0; accent-color: var(--c); }
+.emitter .count { text-align: right; }
 
 /* Show mode: a grid of widgets; buttons 1 tile, faders 1 wide and 2 high, solo groups a full row */
 .show { display: flex; flex-direction: column; gap: 12px; padding: 12px 16px; }
@@ -218,18 +257,11 @@ nav button.active { color: var(--fg); border-color: var(--accent); }
 .function-bar-head h2 { margin: 0; font-size: 1rem; }
 .bar-toggle { color: var(--fg); font-weight: 600; }
 .bar-summary { flex: 1; color: var(--muted); font-size: 0.85rem; }
-/* the strips set the height; while editing they stay invisible underneath the editor, so the bar never changes size */
-.function-bar-body { position: relative; }
-/* min-height: room for the editor when there are no or only a few functions */
-.function-bar-body.editing { min-height: 260px; }
-.function-bar-body.editing .function-strips { visibility: hidden; }
-.function-bar-body > .editor { position: absolute; inset: 8px 0 0; height: auto; }
 .function-strips { display: flex; overflow-x: auto; padding: 8px 0 4px; scrollbar-width: thin; }
 .function-strip { flex: 0 0 96px; display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 0 6px; }
 .function-strip + .function-strip { border-left: 1px solid var(--border); }
 .function-strip .function-name { text-align: center; }
 .function-strip .ch { display: none; } /* the name is on top */
-.strip-actions { display: flex; gap: 12px; }
 .function-name { overflow-wrap: anywhere; font-weight: 600; }
 .link.danger { color: var(--muted); font-size: 0.8rem; }
 .link.danger:hover { color: var(--bad); }

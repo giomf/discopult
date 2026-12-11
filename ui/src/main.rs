@@ -1,7 +1,10 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 
-use discopult_protocol::{ChannelKind, ClientMsg, Fixture, Function, Levels, ServerMsg, SoloButton, Step, UNIVERSE, Widget};
+use discopult_protocol::{
+    ChannelKind, ClientMsg, Direction, Fixture, Function, Levels, Pattern, PatternColor, ServerMsg, SoloButton, Step, UNIVERSE,
+    Widget,
+};
 use leptos::callback::{Callable, Callback};
 use leptos::ev::{MouseEvent, PointerEvent};
 use leptos::prelude::*;
@@ -122,21 +125,35 @@ struct Edit {
 }
 
 /// The type-specific part of an edit, one variant per function type.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Draft {
     /// The fixtures whose faders go into the scene.
     Scene { fixtures: BTreeSet<String> },
     Chaser { steps: Vec<Step> },
+    Pattern { pattern: Pattern },
 }
 
 impl Draft {
     /// Same labels as `Function::kind`.
-    const KINDS: [&'static str; 2] = ["Scene", "Chaser"];
+    const KINDS: [&'static str; 3] = ["Scene", "Chaser", "Pattern"];
 
     /// An empty draft of a type from `KINDS`.
     fn new(kind: &str) -> Self {
         match kind {
             "Chaser" => Draft::Chaser { steps: Vec::new() },
+            "Pattern" => Draft::Pattern {
+                pattern: Pattern {
+                    fixtures: Vec::new(),
+                    colors: vec![PatternColor { mix: [("Red".into(), 255)].into() }],
+                    lit: 1,
+                    fade_in: 0.0,
+                    hold: 0.25,
+                    fade_out: 0.0,
+                    wait: 0.0,
+                    background: None,
+                    direction: Direction::Forward,
+                },
+            },
             _ => Draft::Scene { fixtures: BTreeSet::new() },
         }
     }
@@ -145,6 +162,7 @@ impl Draft {
         match function {
             Function::Scene { values, .. } => Draft::Scene { fixtures: values.keys().cloned().collect() },
             Function::Chaser { steps, .. } => Draft::Chaser { steps: steps.clone() },
+            Function::Pattern { pattern, .. } => Draft::Pattern { pattern: pattern.clone() },
         }
     }
 
@@ -152,6 +170,35 @@ impl Draft {
         match self {
             Draft::Scene { .. } => "Scene",
             Draft::Chaser { .. } => "Chaser",
+            Draft::Pattern { .. } => "Pattern",
+        }
+    }
+
+    /// Where the fixture is in it: `Some(None)` in a scene (no order), `Some(Some(i))` at position i of a pattern's row.
+    fn fixture_position(&self, name: &str) -> Option<Option<usize>> {
+        match self {
+            Draft::Scene { fixtures } => fixtures.contains(name).then_some(None),
+            Draft::Pattern { pattern } => pattern.fixtures.iter().position(|f| f == name).map(Some),
+            Draft::Chaser { .. } => None,
+        }
+    }
+
+    /// Take the fixture out, or add it (a pattern at the end of its row).
+    fn toggle_fixture(&mut self, name: &str) {
+        match self {
+            Draft::Scene { fixtures } => {
+                if !fixtures.remove(name) {
+                    fixtures.insert(name.to_owned());
+                }
+            }
+            Draft::Pattern { pattern: p } => {
+                match p.fixtures.iter().position(|f| f == name) {
+                    Some(i) => _ = p.fixtures.remove(i),
+                    None => p.fixtures.push(name.to_owned()),
+                }
+                p.lit = p.lit.clamp(1, p.fixtures.len().max(1) as u16);
+            }
+            Draft::Chaser { .. } => {}
         }
     }
 
@@ -163,6 +210,10 @@ impl Draft {
                 !steps.is_empty()
                     && steps.iter().all(|s| scenes.contains(&s.scene) && [s.fade_in, s.hold, s.fade_out].iter().all(|t| *t >= 0.0))
                     && steps.iter().map(|s| s.fade_in + s.hold).sum::<f64>() > 0.0
+            }
+            Draft::Pattern { pattern: p } => {
+                !p.colors.is_empty() && p.lit >= 1 && usize::from(p.lit) <= p.fixtures.len() && [p.fade_in, p.hold, p.fade_out, p.wait].iter().all(|t| *t >= 0.0)
+                    && p.fade_in + p.hold + p.wait > 0.0
             }
         }
     }
@@ -180,6 +231,8 @@ enum Mode {
 enum Programmer {
     Fixtures,
     Dmx,
+    /// All functions and the editor.
+    Functions,
 }
 
 #[component]
@@ -201,6 +254,14 @@ fn App() -> impl IntoView {
     // Show mode: is the panel being edited (its toggle sits in the header)
     let panel_editing = RwSignal::new(false);
     connect(store.clone(), online);
+    // starting an edit anywhere (the bar's "+" or ✎) opens the editor; switching views while editing is still fine
+    let editing = Memo::new(move |_| edit.with(Option::is_some));
+    Effect::new(move |_| {
+        if editing.get() {
+            mode.set(Mode::Program);
+            programmer.set(Programmer::Functions);
+        }
+    });
 
     let output = store.output;
     let (master, blackout) = (store.master, store.blackout);
@@ -254,7 +315,8 @@ fn App() -> impl IntoView {
                     Mode::Program => {
                         view! {
                             <nav aria-label="View">
-                                {view_button(Programmer::Fixtures, "Fixtures")} {view_button(Programmer::Dmx, "DMX")}
+                                {view_button(Programmer::Fixtures, "Fixtures")}
+                                {view_button(Programmer::Functions, "Functions")} {view_button(Programmer::Dmx, "DMX")}
                             </nav>
                             <button
                                 class="btn"
@@ -321,11 +383,13 @@ fn App() -> impl IntoView {
                                 let store = store.clone();
                                 move || match programmer.get() {
                                     Programmer::Fixtures => {
-                                        view! { <FixtureView store=store.clone() edit=edit output=output /> }
-                                            .into_any()
+                                        view! { <FixtureView store=store.clone() output=output /> }.into_any()
                                     }
                                     Programmer::Dmx => {
                                         view! { <DmxView chans=store.chans.clone() output=output /> }.into_any()
+                                    }
+                                    Programmer::Functions => {
+                                        view! { <FunctionsView store=store.clone() edit=edit /> }.into_any()
                                     }
                                 }
                             }
@@ -354,10 +418,9 @@ fn output_of(output: RwSignal<Vec<u8>>, ch: usize) -> Signal<u8> {
     Signal::derive(move || output.with(|o| o.get(ch).copied().unwrap_or(0)))
 }
 
-/// Faders grouped per patched fixture; while a scene is edited, tapping a fixture's name adds it or takes it out.
+/// Faders grouped per patched fixture: the desk.
 #[component]
-fn FixtureView(store: Store, edit: RwSignal<Option<Edit>>, output: RwSignal<Vec<u8>>) -> impl IntoView {
-    let selecting = Memo::new(move |_| edit.with(|e| matches!(e, Some(Edit { draft: Draft::Scene { .. }, .. }))));
+fn FixtureView(store: Store, output: RwSignal<Vec<u8>>) -> impl IntoView {
     let Store { chans, fixtures, .. } = store;
     view! {
         <main class="fixtures">
@@ -365,92 +428,189 @@ fn FixtureView(store: Store, edit: RwSignal<Option<Edit>>, output: RwSignal<Vec<
                 fixtures
                     .get()
                     .into_iter()
-                    .map(|Fixture { name, model, address, channels }| {
-                        let first = usize::from(address) - 1;
-                        let faders = channels
-                            .into_iter()
-                            .enumerate()
-                            .filter_map(|(i, channel_def)| {
-                                let ch = first + i;
-                                let tint = match &channel_def.kind {
-                                    ChannelKind::Color { color } => Some(color.clone()),
-                                    _ => None,
-                                };
-                                let label = channel_def.name;
-                                chans.get(ch).map(|&value| {
-                                    let set = channel(ch, value);
-                                    let name = name.clone();
-                                    // editing a scene: moving a fader puts its fixture in the scene (tap the name to take it out)
-                                    let on_change = Callback::new(move |v| {
-                                        set.run(v);
-                                        let missing = edit.with_untracked(|e| {
-                                            matches!(e, Some(Edit { draft: Draft::Scene { fixtures }, .. }) if !fixtures.contains(&name))
-                                        });
-                                        if missing {
-                                            edit.update(|e| {
-                                                if let Some(Edit { draft: Draft::Scene { fixtures }, .. }) = e {
-                                                    fixtures.insert(name.clone());
-                                                }
-                                            });
-                                        }
-                                    });
-                                    view! {
-                                        <Fader
-                                            value=value
-                                            on_change=on_change
-                                            label=label
-                                            title=format!("DMX {}", ch + 1)
-                                            output=output_of(output, ch)
-                                            tint=tint
-                                        />
-                                    }
-                                })
-                            })
-                            .collect_view();
-                        // view! builds children before attributes, so every closure is made up front
-                        let is_selected = {
-                            let name = name.clone();
-                            move || {
-                                edit.with(|e| {
-                                    matches!(e, Some(Edit { draft: Draft::Scene { fixtures }, .. }) if fixtures.contains(&name))
-                                })
-                            }
-                        };
-                        let pressed = {
-                            let is_selected = is_selected.clone();
-                            move || is_selected().to_string()
-                        };
-                        let toggle = {
-                            let name = name.clone();
-                            move |_: MouseEvent| {
-                                edit.update(|e| {
-                                    if let Some(Edit { draft: Draft::Scene { fixtures }, .. }) = e
-                                        && !fixtures.remove(&name)
-                                    {
-                                        fixtures.insert(name.clone());
-                                    }
-                                })
-                            }
-                        };
+                    .map(|fixture| view! { <FixtureGroup fixture=fixture chans=chans.clone() output=output /> })
+                    .collect_view()
+            }}
+        </main>
+    }
+}
+
+/// One fixture's faders under its name, tinted per colour channel.
+#[component]
+fn FixtureGroup(fixture: Fixture, chans: Vec<RwSignal<u8>>, output: RwSignal<Vec<u8>>) -> impl IntoView {
+    let Fixture { name, model, address, channels } = fixture;
+    let first = usize::from(address) - 1;
+    let faders = channels
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, channel_def)| {
+            let ch = first + i;
+            let tint = match &channel_def.kind {
+                ChannelKind::Color { color } => Some(color.clone()),
+                _ => None,
+            };
+            chans.get(ch).map(|&value| {
+                view! {
+                    <Fader
+                        value=value
+                        on_change=channel(ch, value)
+                        label=channel_def.name
+                        title=format!("DMX {}", ch + 1)
+                        output=output_of(output, ch)
+                        tint=tint
+                    />
+                }
+            })
+        })
+        .collect_view();
+    view! {
+        <section class="fixture">
+            <div class="fixture-head">
+                {name}
+                <small>{format!("{model} · {address}")}</small>
+            </div>
+            <div class="faders">{faders}</div>
+        </section>
+    }
+}
+
+/// The fixtures in the scene or pattern being edited, each with ✕ to take it out (a pattern's in running order, with
+/// ← → to move them), then "+ Fixture", which opens the patched fixtures not in it yet to add; it stays open for
+/// adding several.
+#[component]
+fn FixturePicker(edit: RwSignal<Option<Edit>>, fixtures: RwSignal<Vec<Fixture>>) -> impl IntoView {
+    let choosing = RwSignal::new(false);
+    // in: in display order (a scene's in patch order, a pattern's in running order); out: the rest, in patch order
+    let picked = Memo::new(move |_| {
+        edit.with(|e| match e {
+            Some(Edit { draft: Draft::Pattern { pattern }, .. }) => pattern.fixtures.clone(),
+            Some(e) => fixtures.with(|f| f.iter().map(|f| f.name.clone()).filter(|n| e.draft.fixture_position(n).is_some()).collect()),
+            None => Vec::new(),
+        })
+    });
+    let ordered = Memo::new(move |_| edit.with(|e| matches!(e, Some(Edit { draft: Draft::Pattern { .. }, .. }))));
+    let unpicked = Memo::new(move |_| {
+        picked.with(|p| fixtures.with(|f| f.iter().map(|f| f.name.clone()).filter(|n| !p.contains(n)).collect::<Vec<_>>()))
+    });
+    let toggle = move |name: &str| {
+        edit.update(|e| {
+            if let Some(e) = e {
+                e.draft.toggle_fixture(name);
+            }
+        })
+    };
+    let add_all = move |_: MouseEvent| {
+        unpicked.get_untracked().iter().for_each(|n| toggle(n));
+        choosing.set(false);
+    };
+
+    view! {
+        <section class="ed-section">
+        <h3>"Fixtures " <span class="count">{move || picked.with(Vec::len)}</span></h3>
+        <div class="ed-content">
+        <div class="chips">
+            {move || {
+                let names = picked.get();
+                let n = names.len();
+                let ordered = ordered.get();
+                names
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, name)| {
+                        let label = if ordered { format!("{} {name}", i + 1) } else { name.clone() };
+                        let moves = ordered.then(|| {
+                            let (l, r) = (format!("{name}: move left"), format!("{name}: move right"));
+                            (
+                                view! {
+                                    <button
+                                        class="link"
+                                        title="Move left"
+                                        aria-label=l
+                                        disabled=i == 0
+                                        on:click=move |_| update_pattern(edit, |p| p.fixtures.swap(i - 1, i))
+                                    >
+                                        "←"
+                                    </button>
+                                },
+                                view! {
+                                    <button
+                                        class="link"
+                                        title="Move right"
+                                        aria-label=r
+                                        disabled=i + 1 == n
+                                        on:click=move |_| update_pattern(edit, |p| p.fixtures.swap(i, i + 1))
+                                    >
+                                        "→"
+                                    </button>
+                                },
+                            )
+                        });
+                        let (left, right) = moves.unzip();
+                        let out = name.clone();
                         view! {
-                            <section class="fixture" class:selected=is_selected>
+                            <span class="chip">
+                                {left}
+                                {label}
+                                {right}
                                 <button
-                                    class="fixture-head"
-                                    title=move || if selecting.get() { "In the scene" } else { "" }
-                                    disabled=move || !selecting.get()
-                                    aria-pressed=pressed
-                                    on:click=toggle
+                                    class="link danger"
+                                    title="Take out"
+                                    aria-label=format!("Take {name} out")
+                                    on:click=move |_| toggle(&out)
                                 >
-                                    {name}
-                                    <small>{format!("{model} · {address}")}</small>
+                                    "✕"
                                 </button>
-                                <div class="faders">{faders}</div>
-                            </section>
+                            </span>
                         }
                     })
                     .collect_view()
             }}
-        </main>
+            {move || {
+                (!choosing.get() && !unpicked.with(Vec::is_empty))
+                    .then(|| view! { <button class="chip chip-add" on:click=move |_| choosing.set(true)>"+ Fixture"</button> })
+            }}
+        </div>
+        {move || {
+            choosing
+                .get()
+                .then(|| {
+                    view! {
+                        <div class="chooser">
+                            <div class="side-head">
+                                <span class="hint">
+                                    {move || if ordered.get() { "Tap to add at the end of the row" } else { "Tap to add" }}
+                                </span>
+                                <span class="spacer"></span>
+                                <button class="link" disabled=move || unpicked.with(Vec::is_empty) on:click=add_all>
+                                    "All"
+                                </button>
+                                <button class="btn" on:click=move |_| choosing.set(false)>"Done"</button>
+                            </div>
+                            <div class="picker">
+                                {move || {
+                                    unpicked
+                                        .get()
+                                        .into_iter()
+                                        .map(|name| {
+                                            let n = name.clone();
+                                            view! { <button class="pick" on:click=move |_| toggle(&n)>{name}</button> }
+                                        })
+                                        .collect_view()
+                                }}
+                                {move || {
+                                    unpicked.with(Vec::is_empty).then(|| view! { <span class="hint">"Every fixture is in."</span> })
+                                }}
+                            </div>
+                        </div>
+                    }
+                })
+        }}
+        {move || {
+            (picked.with(Vec::is_empty) && !choosing.get())
+                .then(|| view! { <p class="hint">"No fixtures yet: \"+ Fixture\" adds one."</p> })
+        }}
+        </div>
+        </section>
     }
 }
 
@@ -495,23 +655,31 @@ fn save_flag(key: &str, on: bool) {
     }
 }
 
+/// Start making a new function; it starts as a scene, the editor lets you pick the type.
+fn start_new(edit: RwSignal<Option<Edit>>) {
+    send(&ClientMsg::EditStart { function: None });
+    edit.set(Some(Edit { original: None, name: String::new(), draft: Draft::new("Scene") }));
+}
+
+/// Start changing `function`: a scene's values go onto the faders (live), and it goes into the editor.
+fn start_edit(edit: RwSignal<Option<Edit>>, function: &Function) {
+    let name = function.name().to_owned();
+    send(&ClientMsg::EditStart { function: Some(name.clone()) });
+    edit.set(Some(Edit { original: Some(name.clone()), name, draft: Draft::of(function) }));
+}
+
 /// The functions under the faders, like a desk's playback faders: play any of them, "+" makes a new one, ✎ changes
-/// one (one edit at a time; the editor then takes the bar's place). Folds into its head line, which still says how
-/// many play; remembered per device.
+/// one (one edit at a time, in the Functions view). Folds into its head line, which still says how many play;
+/// remembered per device.
 #[component]
 fn FunctionBar(store: Store, edit: RwSignal<Option<Edit>>) -> impl IntoView {
-    let Store { fixtures, functions, levels, .. } = store;
+    let Store { functions, levels, .. } = store;
     let editing = Memo::new(move |_| edit.with(Option::is_some));
     let hidden = RwSignal::new(load_flag(BAR_HIDDEN));
     let toggle = move |_: MouseEvent| {
         let h = !hidden.get_untracked();
         hidden.set(h);
         save_flag(BAR_HIDDEN, h);
-    };
-    // a new function starts as a scene; the editor lets you pick the type
-    let add = move |_: MouseEvent| {
-        send(&ClientMsg::EditStart { function: None });
-        edit.set(Some(Edit { original: None, name: String::new(), draft: Draft::new("Scene") }));
     };
     let summary = move || {
         let (total, playing) = functions.with(|f| {
@@ -549,36 +717,27 @@ fn FunctionBar(store: Store, edit: RwSignal<Option<Edit>>) -> impl IntoView {
                     title="New function"
                     aria-label="New function"
                     disabled=move || editing.get()
-                    on:click=add
+                    on:click=move |_| start_new(edit)
                 >
                     "+"
                 </button>
             </div>
-            // the strips always give the bar its height, so nothing jumps and nothing scrolls whatever the font;
-            // while editing they stay in place invisibly and the editor lies on top (also when the bar is folded)
             {move || {
-                (editing.get() || !hidden.get())
+                (!hidden.get())
                     .then(|| {
                         view! {
-                            <div class="function-bar-body" class:editing=move || editing.get()>
-                                <div class="function-strips" aria-hidden=move || editing.get().to_string()>
-                                    {move || {
-                                        functions
-                                            .get()
-                                            .into_iter()
-                                            .map(|function| {
-                                                view! { <FunctionStrip function=function levels=levels edit=edit /> }
-                                            })
-                                            .collect_view()
-                                    }}
-                                    {move || {
-                                        functions
-                                            .with(Vec::is_empty)
-                                            .then(|| view! { <p class="hint">"No functions yet: \"+\" makes one."</p> })
-                                    }}
-                                </div>
+                            <div class="function-strips">
                                 {move || {
-                                    editing.get().then(|| view! { <Editor edit=edit fixtures=fixtures functions=functions /> })
+                                    functions
+                                        .get()
+                                        .into_iter()
+                                        .map(|function| view! { <FunctionStrip function=function levels=levels edit=edit /> })
+                                        .collect_view()
+                                }}
+                                {move || {
+                                    functions
+                                        .with(Vec::is_empty)
+                                        .then(|| view! { <p class="hint">"No functions yet: \"+\" makes one."</p> })
                                 }}
                             </div>
                         }
@@ -588,13 +747,131 @@ fn FunctionBar(store: Store, edit: RwSignal<Option<Edit>>) -> impl IntoView {
     }
 }
 
+/// What a function is made of, in a few words, for the function list.
+fn summary(function: &Function) -> String {
+    let count = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
+    match function {
+        Function::Scene { values, .. } => count(values.len(), "fixture"),
+        Function::Chaser { steps, .. } => {
+            let loop_time: f64 = steps.iter().map(|s| s.fade_in + s.hold).sum();
+            format!("{} · {} s", count(steps.len(), "step"), (loop_time * 10.0).round() / 10.0)
+        }
+        Function::Pattern { pattern: p, .. } => {
+            format!("{} · {}", count(p.fixtures.len(), "fixture"), count(p.colors.len(), "colour"))
+        }
+    }
+}
+
+/// Would leaving this edit lose anything: a new function with a name or content, or a changed name, content or
+/// (a scene's values live on the faders) a fader of the scene moved.
+fn has_changes(e: &Edit, functions: &[Function], fixtures: &[Fixture], chans: &[RwSignal<u8>]) -> bool {
+    let Some(original) = &e.original else {
+        return !e.name.trim().is_empty() || e.draft != Draft::new(e.draft.kind());
+    };
+    let Some(function) = functions.iter().find(|f| f.name() == original) else { return true };
+    if e.name.trim() != original || e.draft != Draft::of(function) {
+        return true;
+    }
+    let Function::Scene { values, .. } = function else { return false };
+    values.iter().any(|(fixture, channels)| {
+        fixtures.iter().find(|f| &f.name == fixture).is_some_and(|f| {
+            channels.iter().any(|(channel, &v)| {
+                f.channels
+                    .iter()
+                    .position(|c| &c.name == channel)
+                    .and_then(|i| chans.get(usize::from(f.address) - 1 + i))
+                    .is_some_and(|s| s.get_untracked() != v)
+            })
+        })
+    })
+}
+
+/// Program mode's Functions view: every function in a list (what it is made of, a bar for how strongly it plays),
+/// and the one being made or changed in the editor beside it, with the room a chaser's steps or a pattern's colours
+/// need. Tapping another one switches to it, asking first if that would lose changes.
+#[component]
+fn FunctionsView(store: Store, edit: RwSignal<Option<Edit>>) -> impl IntoView {
+    let Store { functions, fixtures, levels, .. } = store.clone();
+    let chans = StoredValue::new(store.chans.clone());
+    let editing = Memo::new(move |_| edit.with(Option::is_some));
+    let current = Memo::new(move |_| edit.with(|e| e.as_ref().and_then(|e| e.original.clone())));
+    // None: a new function
+    let open = move |target: Option<&Function>| {
+        let Some(e) = edit.get_untracked() else {
+            return target.map_or_else(|| start_new(edit), |f| start_edit(edit, f));
+        };
+        if target.is_some_and(|f| e.original.as_deref() == Some(f.name())) {
+            return; // already open
+        }
+        let changed = functions.with_untracked(|f| fixtures.with_untracked(|x| chans.with_value(|c| has_changes(&e, f, x, c))));
+        if changed && !confirm("Discard the unsaved changes?") {
+            return;
+        }
+        send(&ClientMsg::EditEnd); // faders back first, then the next edit starts from there
+        target.map_or_else(|| start_new(edit), |f| start_edit(edit, f));
+    };
+    view! {
+        <main class="functions-view">
+            <div class="function-list">
+                <button class="btn" on:click=move |_| open(None)>
+                    "+ New function"
+                </button>
+                {move || {
+                    functions
+                        .get()
+                        .into_iter()
+                        .map(|function| {
+                            let name = function.name().to_owned();
+                            let (n, l) = (name.clone(), name.clone());
+                            let level = Memo::new(move |_| levels.with(|v| v.get(&l).copied().unwrap_or(0)));
+                            let details = summary(&function);
+                            view! {
+                                <button
+                                    class="function-item"
+                                    class:current=move || current.with(|c| c.as_deref() == Some(n.as_str()))
+                                    style=move || format!("--l: {}%", u32::from(level.get()) * 100 / 255)
+                                    title=move || match level.get() {
+                                        0 => String::new(),
+                                        v => format!("Playing at {}%", u32::from(v) * 100 / 255),
+                                    }
+                                    on:click=move |_| open(Some(&function))
+                                >
+                                    <span class="kind">{function.kind()}</span>
+                                    <span class="item-text">
+                                        <span class="function-name">{name}</span>
+                                        <small>{details}</small>
+                                    </span>
+                                </button>
+                            }
+                        })
+                        .collect_view()
+                }}
+            </div>
+            {
+                let store = store.clone();
+                move || {
+                    // rebuilt when another function is opened: the editor keeps which one it changes
+                    current.track();
+                    if editing.get() {
+                        view! { <Editor edit=edit store=store.clone() /> }.into_any()
+                    } else {
+                        view! { <p class="hint editor-empty">"Tap a function to change it, or make a new one."</p> }.into_any()
+                    }
+                }
+            }
+        </main>
+    }
+}
+
 /// The function being made or changed: type (only while new), name (renames an existing one), type-specific
 /// controls, cancel and save.
 /// Both end the edit and the server puts the faders back to before it started.
 #[component]
-fn Editor(edit: RwSignal<Option<Edit>>, fixtures: RwSignal<Vec<Fixture>>, functions: RwSignal<Vec<Function>>) -> impl IntoView {
+fn Editor(edit: RwSignal<Option<Edit>>, store: Store) -> impl IntoView {
+    let (fixtures, functions) = (store.fixtures, store.functions);
     // fixed for the editor's life: it is rebuilt for every new edit
     let original = edit.with_untracked(|e| e.as_ref().expect("editor only shows while editing").original.clone());
+    let is_new = original.is_none();
     // Memo: the type-specific part is rebuilt only when the type changes
     let kind = Memo::new(move |_| edit.with(|e| e.as_ref().map_or("Scene", |e| e.draft.kind())));
     let scenes = Memo::new(move |_| {
@@ -643,6 +920,7 @@ fn Editor(edit: RwSignal<Option<Edit>>, fixtures: RwSignal<Vec<Fixture>>, functi
             send(&match draft {
                 Draft::Scene { fixtures } => ClientMsg::SceneRecord { name, fixtures: fixtures.into_iter().collect() },
                 Draft::Chaser { steps } => ClientMsg::ChaserRecord { name, steps },
+                Draft::Pattern { pattern } => ClientMsg::PatternRecord { name, pattern },
             });
             send(&ClientMsg::EditEnd); // after the record: one socket keeps the order
             edit.set(None);
@@ -652,117 +930,112 @@ fn Editor(edit: RwSignal<Option<Edit>>, fixtures: RwSignal<Vec<Fixture>>, functi
         send(&ClientMsg::EditEnd);
         edit.set(None);
     };
+    // only for a stored function: deleting it ends the edit, faders back to before it
+    let delete = {
+        let original = original.clone();
+        move |_: MouseEvent| {
+            let Some(name) = original.clone() else { return };
+            if confirm(&format!("Delete {} '{name}'?", kind.get_untracked().to_lowercase())) {
+                send(&ClientMsg::FunctionDelete { name });
+                send(&ClientMsg::EditEnd);
+                edit.set(None);
+            }
+        }
+    };
 
     view! {
-        // left: the same for every type (what it is, its name, cancel/save), so switching type moves nothing there;
-        // right, after a separator: what belongs to the type
+        // header (what it is; delete, cancel, save) pinned while the page scrolls, then labelled sections: type (only while
+        // new), name, and what belongs to the type
         <div class="editor">
-            <div class="editor-meta">
-                <div class="editor-title">
-                    {match original {
-                        Some(_) => view! { <h2>{move || format!("Edit {}", kind.get().to_lowercase())}</h2> }.into_any(),
-                        None => {
-                            view! {
-                                <h2>"New"</h2>
-                                <nav class="kinds" aria-label="Type">
-                                    {Draft::KINDS
-                                        .into_iter()
-                                        .map(|k| {
-                                            view! {
-                                                <button class:active=move || kind.get() == k on:click=move |_| set_kind(k)>
-                                                    {k}
-                                                </button>
-                                            }
-                                        })
-                                        .collect_view()}
-                                </nav>
-                            }
-                                .into_any()
+            <div class="editor-head">
+                <h2>
+                    {move || {
+                        let what = kind.get();
+                        match (is_new, name().trim()) {
+                            (true, "") => format!("New {}", what.to_lowercase()),
+                            (_, "") => what.to_owned(),
+                            (_, n) => format!("{what} · {n}"),
                         }
                     }}
-                </div>
-                <label class="field">
-                    <span>"Name"</span>
-                    <input type="text" prop:value=name on:input=move |ev| set_name(event_target_value(&ev)) />
-                </label>
-                <div class="editor-actions">
-                    <button class="btn" on:click=cancel>"Cancel"</button>
-                    <button class="btn primary" disabled=move || !valid() on:click=save>"Save"</button>
-                </div>
+                </h2>
+                <span class="spacer"></span>
+                {(!is_new).then(|| view! { <button class="btn delete" on:click=delete.clone()>"Delete"</button> })}
+                <button class="btn" on:click=cancel>"Cancel"</button>
+                <button class="btn primary" disabled=move || !valid() on:click=save>"Save"</button>
             </div>
+            {is_new
+                .then(|| {
+                    view! {
+                        <section class="ed-section">
+                            <h3>"Type"</h3>
+                            <nav class="kinds ed-content" aria-label="Type">
+                                {Draft::KINDS
+                                    .into_iter()
+                                    .map(|k| {
+                                        view! {
+                                            <button class:active=move || kind.get() == k on:click=move |_| set_kind(k)>
+                                                {k}
+                                            </button>
+                                        }
+                                    })
+                                    .collect_view()}
+                            </nav>
+                        </section>
+                    }
+                })}
+            <label class="ed-section">
+                <h3>"Name"</h3>
+                <input class="ed-content" type="text" prop:value=name on:input=move |ev| set_name(event_target_value(&ev)) />
+            </label>
             <div class="editor-body">
                 {move || match kind.get() {
                     "Chaser" => view! { <StepsEditor edit=edit scenes=scenes /> }.into_any(),
-                    _ => view! { <SceneSelection edit=edit fixtures=fixtures /> }.into_any(),
+                    "Pattern" => view! { <PatternEditor edit=edit fixtures=fixtures /> }.into_any(),
+                    _ => view! { <SceneEditor edit=edit store=store.clone() /> }.into_any(),
                 }}
             </div>
         </div>
     }
 }
 
-/// Scene editor part: the fixtures in the scene, in patch order, each with ✕ to take it out; all or none.
-/// Fixtures are added on the faders above (moving one, or tapping its name).
+/// Scene editor part: tap the fixtures in, then set their faders here; those values are the scene.
 #[component]
-fn SceneSelection(edit: RwSignal<Option<Edit>>, fixtures: RwSignal<Vec<Fixture>>) -> impl IntoView {
-    let set_fixtures = move |all: bool| {
-        let names = if all { fixtures.with_untracked(|f| f.iter().map(|f| f.name.clone()).collect()) } else { BTreeSet::new() };
-        edit.update(|e| {
-            if let Some(Edit { draft: Draft::Scene { fixtures }, .. }) = e {
-                *fixtures = names;
-            }
-        })
-    };
-    let included = move || {
+fn SceneEditor(edit: RwSignal<Option<Edit>>, store: Store) -> impl IntoView {
+    let Store { chans, fixtures, output, .. } = store;
+    // Memo: the fader groups are rebuilt only when a fixture comes in or goes out, not on every edit
+    let picked = Memo::new(move |_| {
         edit.with(|e| match e {
             Some(Edit { draft: Draft::Scene { fixtures: chosen }, .. }) => {
-                fixtures.with(|f| f.iter().filter(|f| chosen.contains(&f.name)).map(|f| f.name.clone()).collect())
+                fixtures.with(|f| f.iter().filter(|f| chosen.contains(&f.name)).cloned().collect::<Vec<_>>())
             }
             _ => Vec::new(),
         })
-    };
-    let remove = move |name: String| {
-        edit.update(|e| {
-            if let Some(Edit { draft: Draft::Scene { fixtures }, .. }) = e {
-                fixtures.remove(&name);
-            }
-        })
-    };
+    });
     view! {
-        <div class="side-head">
-            <h3>"Fixtures in this scene"</h3>
-            <span class="count">{move || included().len()}</span>
-            <span class="spacer"></span>
-            <button class="link" on:click=move |_| set_fixtures(true)>"All"</button>
-            <button class="link" on:click=move |_| set_fixtures(false)>"None"</button>
-        </div>
-        <div class="chips">
-            {move || {
-                included()
-                    .into_iter()
-                    .map(|name| {
-                        let label = format!("Take {name} out");
-                        let n = name.clone();
-                        view! {
-                            <span class="chip">
-                                {name}
-                                <button class="link danger" title="Take out" aria-label=label on:click=move |_| remove(n.clone())>
-                                    "✕"
-                                </button>
-                            </span>
-                        }
-                    })
-                    .collect_view()
-            }}
-        </div>
-        <p class="hint">
-            {move || {
-                if included().is_empty() {
-                    "No fixtures yet: move a fader or tap a fixture name above."
-                } else {
-                    "Move a fader or tap a fixture name above to add one."
-                }
-            }}
-        </p>
+        <FixturePicker edit=edit fixtures=fixtures />
+        {move || {
+            let chans = chans.clone();
+            (!picked.with(Vec::is_empty))
+                .then(|| {
+                    view! {
+                        <section class="ed-section">
+                            <h3>"Values"</h3>
+                            <div class="ed-content">
+                                <div class="fixtures scene-faders">
+                                    {move || {
+                                        picked
+                                            .get()
+                                            .into_iter()
+                                            .map(|fixture| view! { <FixtureGroup fixture=fixture chans=chans.clone() output=output /> })
+                                            .collect_view()
+                                    }}
+                                </div>
+                                <p class="hint">"The faders are the scene: what they show is saved."</p>
+                            </div>
+                        </section>
+                    }
+                })
+        }}
     }
 }
 
@@ -896,11 +1169,9 @@ fn StepsEditor(edit: RwSignal<Option<Edit>>, scenes: Memo<Vec<String>>) -> impl 
     };
 
     view! {
-        <div class="side-head">
-            <h3>"Steps"</h3>
-            <span class="count">{move || count.get()}</span>
-        </div>
-        <div class="steps-wrap">
+        <section class="ed-section">
+        <h3>"Steps " <span class="count">{move || count.get()}</span></h3>
+        <div class="ed-content steps-wrap">
             // steps side by side, left to right in play order, like a timeline
             <div class="steps">
                 {move || (0..count.get()).map(row).collect_view()}
@@ -919,11 +1190,251 @@ fn StepsEditor(edit: RwSignal<Option<Edit>>, scenes: Memo<Vec<String>>) -> impl 
             </div>
             <p class="hint">"Seconds. A step fades in, holds, then fades out while the next one runs."</p>
         </div>
+        </section>
     }
 }
 
-/// One function in the bar, the same for every type: type tag, name, edit and delete on top, then the same
-/// vertical fader as the channels. Edit and delete wait while anything is being edited.
+/// Change the pattern being edited; nothing if it isn't one.
+fn update_pattern(edit: RwSignal<Option<Edit>>, f: impl FnOnce(&mut Pattern)) {
+    edit.update(|e| {
+        if let Some(Edit { draft: Draft::Pattern { pattern }, .. }) = e {
+            f(pattern);
+        }
+    })
+}
+
+/// Read from the pattern being edited, or the default if there is none.
+fn pattern_value<T: Default>(edit: RwSignal<Option<Edit>>, f: impl FnOnce(&Pattern) -> T) -> T {
+    edit.with(|e| match e {
+        Some(Edit { draft: Draft::Pattern { pattern }, .. }) => f(pattern),
+        _ => T::default(),
+    })
+}
+
+/// A pattern's lap colour `i`, or its background for None.
+fn color_slot(p: &Pattern, slot: Option<usize>) -> Option<&PatternColor> {
+    slot.map_or(p.background.as_ref(), |i| p.colors.get(i))
+}
+
+fn color_slot_mut(p: &mut Pattern, slot: Option<usize>) -> Option<&mut PatternColor> {
+    match slot {
+        Some(i) => p.colors.get_mut(i),
+        None => p.background.as_mut(),
+    }
+}
+
+/// CSS colour of a mix: the emitters' colours added up, so the swatch looks roughly like the light.
+fn mix_css(mix: &std::collections::BTreeMap<String, u8>, emitters: &[(String, String)]) -> String {
+    let mut rgb = [0f64; 3];
+    for (name, hex) in emitters {
+        let v = f64::from(mix.get(name).copied().unwrap_or(0)) / 255.0;
+        for (i, part) in rgb.iter_mut().enumerate() {
+            *part += v * f64::from(u8::from_str_radix(hex.get(1 + 2 * i..3 + 2 * i).unwrap_or("0"), 16).unwrap_or(0));
+        }
+    }
+    let [r, g, b] = rgb.map(|p| p.min(255.0).round() as u8);
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+/// A number field in the pattern editor, applied on Enter or leaving it; not a valid number shows the old value again.
+fn pattern_number(
+    edit: RwSignal<Option<Edit>>,
+    label: &'static str,
+    step: &'static str,
+    get: fn(&Pattern) -> f64,
+    set: fn(&mut Pattern, f64),
+) -> impl IntoView {
+    view! {
+        <label>
+            {label}
+            <input
+                type="number"
+                min="0"
+                step=step
+                inputmode="decimal"
+                prop:value=move || pattern_value(edit, get).to_string()
+                on:focus={|ev| event_target::<HtmlInputElement>(&ev).select()}
+                on:change={move |ev| match event_target_value(&ev).trim().parse::<f64>() {
+                    Ok(v) if v.is_finite() && v >= 0.0 => update_pattern(edit, |p| set(p, v)),
+                    _ => event_target::<HtmlInputElement>(&ev).set_value(&pattern_value(edit, get).to_string()),
+                }}
+            />
+        </label>
+    }
+}
+
+/// Pattern editor part: the row of fixtures in order, the colours (one per lap) as mixes of the colour channels the
+/// patch has, and how the block runs.
+#[component]
+fn PatternEditor(edit: RwSignal<Option<Edit>>, fixtures: RwSignal<Vec<Fixture>>) -> impl IntoView {
+    // every colour channel name in the patch, first seen first, with its light colour
+    let emitters = Memo::new(move |_| {
+        let mut out: Vec<(String, String)> = Vec::new();
+        fixtures.with(|f| {
+            for c in f.iter().flat_map(|f| &f.channels) {
+                if let ChannelKind::Color { color } = &c.kind
+                    && !out.iter().any(|(n, _)| *n == c.name)
+                {
+                    out.push((c.name.clone(), color.clone()));
+                }
+            }
+        });
+        out
+    });
+    // Memo: colour cards are rebuilt only when colours are added or removed, so a field keeps focus while typing
+    let colors = Memo::new(move |_| pattern_value(edit, |p| p.colors.len()));
+    let has_background = Memo::new(move |_| pattern_value(edit, |p| p.background.is_some()));
+    // `slot`: a lap colour by index, or None for the background
+    let color_card = move |slot: Option<usize>| {
+        let what = slot.map_or("Background".to_owned(), |i| format!("Colour {}", i + 1));
+        let mix = move || pattern_value(edit, |p| color_slot(p, slot).map(|c| c.mix.clone()).unwrap_or_default());
+        let swatch = move || format!("background: {}", emitters.with(|e| mix_css(&mix(), e)));
+        let sliders = move || {
+            emitters
+                .get()
+                .into_iter()
+                .map(|(name, hex)| {
+                    let n = name.clone();
+                    let value = Signal::derive(move || mix().get(&n).copied().unwrap_or(0));
+                    let set = {
+                        let name = name.clone();
+                        move |ev| {
+                            let v: u8 = event_target_value(&ev).parse().unwrap_or(0);
+                            update_pattern(edit, |p| {
+                                if let Some(c) = color_slot_mut(p, slot) {
+                                    if v == 0 { c.mix.remove(&name) } else { c.mix.insert(name.clone(), v) };
+                                }
+                            })
+                        }
+                    };
+                    view! {
+                        <label class="emitter" style=format!("--c: {hex}")>
+                            <span>{name.clone()}</span>
+                            <input type="range" min="0" max="255" prop:value=move || value.get().to_string() on:input=set />
+                            <span class="count">{value}</span>
+                        </label>
+                    }
+                })
+                .collect_view()
+        };
+        view! {
+            <div class="step">
+                <div class="step-head">
+                    <span class="step-no">{slot.map(|i| i + 1)}</span>
+                    <span class="swatch" style=swatch></span>
+                    <span class="spacer"></span>
+                    <button
+                        class="link danger"
+                        title="Remove"
+                        aria-label=format!("{what}: remove")
+                        // a pattern needs at least one colour; the background can always go
+                        disabled=move || slot.is_some() && colors.get() <= 1
+                        on:click=move |_| update_pattern(edit, |p| match slot {
+                            Some(i) => _ = p.colors.remove(i),
+                            None => p.background = None,
+                        })
+                    >
+                        "✕"
+                    </button>
+                </div>
+                <div class="emitters">{sliders}</div>
+            </div>
+        }
+    };
+    // a new colour starts empty (all channels 0)
+    let add_color = move |_: MouseEvent| {
+        update_pattern(edit, |p| p.colors.push(PatternColor { mix: Default::default() }))
+    };
+    let direction = move || pattern_value(edit, |p| p.direction);
+
+    view! {
+        <FixturePicker edit=edit fixtures=fixtures />
+        <section class="ed-section">
+        <h3>"Run"</h3>
+        <div class="ed-content pattern-settings">
+            <label>
+                "Lit"
+                <input
+                    type="number"
+                    min="1"
+                    step="1"
+                    inputmode="numeric"
+                    prop:value=move || pattern_value(edit, |p| p.lit).to_string()
+                    on:focus={|ev| event_target::<HtmlInputElement>(&ev).select()}
+                    on:change={move |ev| {
+                        let max = pattern_value(edit, |p| p.fixtures.len()).max(1);
+                        match event_target_value(&ev).trim().parse::<usize>() {
+                            Ok(v) if v >= 1 => update_pattern(edit, |p| p.lit = v.min(max) as u16),
+                            _ => event_target::<HtmlInputElement>(&ev).set_value(&pattern_value(edit, |p| p.lit).to_string()),
+                        }
+                    }}
+                />
+            </label>
+            {pattern_number(edit, "Fade in s", "0.05", |p| p.fade_in, |p, v| p.fade_in = v)}
+            {pattern_number(edit, "Hold s", "0.05", |p| p.hold, |p, v| p.hold = v)}
+            {pattern_number(edit, "Fade out s", "0.05", |p| p.fade_out, |p, v| p.fade_out = v)}
+            {pattern_number(edit, "Wait s", "0.05", |p| p.wait, |p, v| p.wait = v)}
+            <label>
+                "Direction"
+                <select on:change=move |ev| {
+                    let d = match event_target_value(&ev).as_str() {
+                        "backward" => Direction::Backward,
+                        "bounce" => Direction::Bounce,
+                        _ => Direction::Forward,
+                    };
+                    update_pattern(edit, |p| p.direction = d);
+                }>
+                    <option value="forward" selected=move || direction() == Direction::Forward>"Forward"</option>
+                    <option value="backward" selected=move || direction() == Direction::Backward>"Backward"</option>
+                    <option value="bounce" selected=move || direction() == Direction::Bounce>"Bounce"</option>
+                </select>
+            </label>
+        </div>
+        </section>
+        <section class="ed-section">
+        <h3>"Colours " <span class="count">{move || colors.get()}</span></h3>
+        <div class="ed-content steps-wrap">
+            <div class="steps">
+                {move || (0..colors.get()).map(|i| color_card(Some(i))).collect_view()}
+                <button class="step step-add" on:click=add_color>
+                    "+ colour"
+                </button>
+            </div>
+            <p class="hint">
+                "Each position fades in, holds and fades out; Wait counts from when it starts fading out until the next one starts: 0 = they cross over, as long as Fade out = one after the other, longer = a pause. Each lap in the next colour."
+            </p>
+        </div>
+        </section>
+        <section class="ed-section">
+        <h3>"Background"</h3>
+        <div class="ed-content steps-wrap">
+            {move || {
+                if has_background.get() {
+                    view! { <div class="steps">{color_card(None)}</div> }.into_any()
+                } else {
+                    view! {
+                        <div class="chips">
+                            <button
+                                class="chip chip-add"
+                                on:click=move |_| update_pattern(edit, |p| {
+                                    p.background = Some(PatternColor { mix: Default::default() })
+                                })
+                            >
+                                "+ Background"
+                            </button>
+                            <span class="hint">"None: fixtures the block isn't on stay dark."</span>
+                        </div>
+                    }
+                        .into_any()
+                }
+            }}
+        </div>
+        </section>
+    }
+}
+
+/// One function in the bar, the same for every type: type tag and name on top, then the same vertical fader as the
+/// channels; it is changed or deleted in the Functions view.
 #[component]
 fn FunctionStrip(function: Function, levels: RwSignal<Levels>, edit: RwSignal<Option<Edit>>) -> impl IntoView {
     let name = function.name().to_owned();
@@ -932,20 +1443,15 @@ fn FunctionStrip(function: Function, levels: RwSignal<Levels>, edit: RwSignal<Op
     let details = match &draft {
         Draft::Scene { fixtures } => format!("Fixtures: {}", fixtures.iter().cloned().collect::<Vec<_>>().join(", ")),
         Draft::Chaser { steps } => format!("Steps: {}", steps.iter().map(|s| s.scene.as_str()).collect::<Vec<_>>().join(" → ")),
+        Draft::Pattern { pattern: p } => format!(
+            "Fixtures: {}\nColours: {}",
+            p.fixtures.join(" → "),
+            p.colors.len()
+        ),
     };
-    // Memo is Copy: view! builds children before attributes, so a plain closure would be moved too early
-    let busy = Memo::new(move |_| edit.with(Option::is_some));
     let is_editing = {
         let name = name.clone();
         Memo::new(move |_| edit.with(|e| e.as_ref().is_some_and(|e| e.original.as_deref() == Some(name.as_str()))))
-    };
-    // its values onto the faders (live) and into the editor
-    let start_edit = {
-        let name = name.clone();
-        move |_: MouseEvent| {
-            send(&ClientMsg::EditStart { function: Some(name.clone()) });
-            edit.set(Some(Edit { original: Some(name.clone()), name: name.clone(), draft: draft.clone() }));
-        }
     };
     let level = {
         let name = name.clone();
@@ -960,39 +1466,11 @@ fn FunctionStrip(function: Function, levels: RwSignal<Levels>, edit: RwSignal<Op
             send(&ClientMsg::FunctionLevel { name: name.clone(), level: v });
         })
     };
-    let delete = {
-        let name = name.clone();
-        move |_: MouseEvent| {
-            if confirm(&format!("Delete {} '{name}'?", kind.to_lowercase())) {
-                send(&ClientMsg::FunctionDelete { name: name.clone() });
-            }
-        }
-    };
 
     view! {
         <div class="function-strip" class:editing=move || is_editing.get() title=details>
             <span class="kind">{kind}</span>
             <span class="function-name">{name.clone()}</span>
-            <div class="strip-actions">
-                <button
-                    class="link"
-                    title="Edit"
-                    disabled=move || busy.get()
-                    aria-label=format!("Edit {name}")
-                    on:click=start_edit
-                >
-                    "✎"
-                </button>
-                <button
-                    class="link danger"
-                    title="Delete"
-                    disabled=move || busy.get()
-                    aria-label=format!("Delete {name}")
-                    on:click=delete
-                >
-                    "🗑"
-                </button>
-            </div>
             // label = name for the accessible names; the strip shows the name on top instead of under the fader
             <Fader value=level on_change=on_change label=name.clone() title=details.clone() />
         </div>

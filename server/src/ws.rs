@@ -114,6 +114,14 @@ fn apply(state: &AppState, from: u64, msg: ClientMsg) {
             }
             Err(e) => log::warn!("client {from}: {e}"),
         },
+        ClientMsg::PatternRecord { name, pattern } => match live.record_pattern(&name, pattern) {
+            Ok(()) => {
+                broadcast(true, live.functions_msg());
+                drop(live);
+                save(state);
+            }
+            Err(e) => log::warn!("client {from}: {e}"),
+        },
         ClientMsg::Master { level } => {
             live.master = level;
             broadcast(false, ServerMsg::Master { level });
