@@ -23,8 +23,9 @@ pub struct Live {
     mastered: [bool; UNIVERSE],
     /// Per DMX channel: where "Clear faders" puts it; from the patch.
     home: [u8; UNIVERSE],
-    /// Faders (and their change times) from before editing started; put back when editing ends.
-    before_edit: Option<([u8; UNIVERSE], [Option<Instant>; UNIVERSE])>,
+    /// The client editing, and the faders (and their change times) from before editing started; put back when
+    /// that client ends the edit or leaves.
+    before_edit: Option<(u64, [u8; UNIVERSE], [Option<Instant>; UNIVERSE])>,
     /// When each playing function went up from level 0; chasers run from there.
     started: HashMap<String, Instant>,
     /// Grand master, scales the whole output; 255 = full. Live only, like levels.
@@ -480,13 +481,16 @@ impl Live {
 
     /// Start editing: remember the faders for `edit_end`, then put the function's values on them (nothing for a
     /// new function, `None`); other faders stay. False if there is no such function. Starting again keeps the
-    /// first remembered faders.
-    pub fn edit_start(&mut self, name: Option<&str>) -> bool {
+    /// first remembered faders; the edit then belongs to client `by`, the one who started last.
+    pub fn edit_start(&mut self, name: Option<&str>, by: u64) -> bool {
         let i = match name.map(|n| self.functions.iter().position(|f| f.name() == n)) {
             Some(None) => return false,
             found => found.flatten(),
         };
-        self.before_edit.get_or_insert((self.faders, self.fader_since));
+        match &mut self.before_edit {
+            Some((owner, ..)) => *owner = by,
+            None => self.before_edit = Some((by, self.faders, self.fader_since)),
+        }
         let Some(i) = i else { return true };
         let now = Instant::now();
         for &(ch, v) in &self.layers[i] {
@@ -496,15 +500,16 @@ impl Live {
         true
     }
 
-    /// Faders back to before editing started. False if nothing was being edited.
-    pub fn edit_end(&mut self) -> bool {
-        match self.before_edit.take() {
-            Some((faders, since)) => {
+    /// Faders back to before editing started. False, and nothing changes, if client `by` isn't the one editing.
+    pub fn edit_end(&mut self, by: u64) -> bool {
+        match self.before_edit {
+            Some((owner, faders, since)) if owner == by => {
                 self.faders = faders;
                 self.fader_since = since;
+                self.before_edit = None;
                 true
             }
-            None => false,
+            _ => false,
         }
     }
 
@@ -725,14 +730,16 @@ mod tests {
         live.record("red", &["A".into()]).unwrap();
         live.clear();
         live.set(2, 9); // B Dimmer, not in the scene
-        assert!(live.edit_start(Some("red")));
+        assert!(live.edit_start(Some("red"), 1));
         assert_eq!(&live.faders[..3], &[0, 255, 9]); // scene channels loaded, others untouched
-        assert!(!live.edit_start(Some("nope")));
+        assert!(!live.edit_start(Some("nope"), 1));
         live.set(1, 7); // edit
-        assert!(live.edit_start(None)); // starting again keeps the first backup
-        assert!(live.edit_end());
+        assert!(live.edit_start(None, 1)); // starting again keeps the first backup
+        assert!(!live.edit_end(2)); // another desk can't end it
+        assert_eq!(live.faders[1], 7);
+        assert!(live.edit_end(1));
         assert_eq!(&live.faders[..3], &[0, 0, 9]); // back to before editing
-        assert!(!live.edit_end());
+        assert!(!live.edit_end(1));
 
         assert!(live.delete("red"));
         assert!(!live.delete("red"));

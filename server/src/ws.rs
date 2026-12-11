@@ -50,10 +50,15 @@ async fn client(socket: WebSocket, state: Arc<AppState>) {
             }
         }
     }
+    // a desk that left mid-edit (reload, Wi-Fi gone) never sends EditEnd: put the faders back for it
+    let mut live = state.live();
+    if live.edit_end(id) {
+        let _ = state.tx.send((None, ServerMsg::Values { values: live.faders.to_vec() }));
+    }
 }
 
 fn full(state: &AppState) -> ServerMsg {
-    state.live.lock().unwrap().full()
+    state.live().full()
 }
 
 async fn send(sink: &mut SplitSink<WebSocket, Message>, msg: &ServerMsg) -> Result<(), axum::Error> {
@@ -66,7 +71,7 @@ fn apply(state: &AppState, from: u64, msg: ClientMsg) {
     let broadcast = |to_sender: bool, msg| {
         let _ = state.tx.send((if to_sender { None } else { Some(from) }, msg));
     };
-    let mut live = state.live.lock().unwrap();
+    let mut live = state.live();
     match msg {
         ClientMsg::Set { ch, v } => {
             if live.set(ch, v) {
@@ -87,14 +92,14 @@ fn apply(state: &AppState, from: u64, msg: ClientMsg) {
             }
         }
         ClientMsg::EditStart { function } => {
-            if live.edit_start(function.as_deref()) {
+            if live.edit_start(function.as_deref(), from) {
                 broadcast(true, ServerMsg::Values { values: live.faders.to_vec() });
             } else {
                 log::warn!("client {from}: no function '{}'", function.unwrap_or_default());
             }
         }
         ClientMsg::EditEnd => {
-            if live.edit_end() {
+            if live.edit_end(from) {
                 broadcast(true, ServerMsg::Values { values: live.faders.to_vec() });
             }
         }
@@ -171,9 +176,9 @@ fn apply(state: &AppState, from: u64, msg: ClientMsg) {
 /// Write the functions and the panel to the project file. Takes the snapshot under `save_lock`, so the last save
 /// always has the latest functions even when two clients record at once.
 fn save(state: &AppState) {
-    let _guard = state.save_lock.lock().unwrap();
+    let _guard = state.save_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let (functions, panel, fixtures) = {
-        let live = state.live.lock().unwrap();
+        let live = state.live();
         (live.functions.clone(), live.panel.clone(), live.fixtures.clone())
     };
     if let Err(e) = crate::project::save(&state.project_path, &functions, &panel, &fixtures) {
@@ -188,12 +193,12 @@ const OUTPUT_PERIOD: std::time::Duration = std::time::Duration::from_millis(66);
 /// Send the output to all browsers whenever it changed, so their output bars show exactly what
 /// goes out, whatever is playing.
 pub async fn output_feed(state: Arc<AppState>) {
-    let mut last = state.live.lock().unwrap().output();
+    let mut last = state.live().output();
     let mut tick = tokio::time::interval(OUTPUT_PERIOD);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tick.tick().await;
-        let out = state.live.lock().unwrap().output();
+        let out = state.live().output();
         if out != last {
             last = out;
             let _ = state.tx.send((None, ServerMsg::Output { values: out.to_vec() }));
@@ -211,14 +216,14 @@ mod tests {
         let state = AppState::new(Live::new(vec![], vec![]), Default::default());
         let mut rx = state.tx.subscribe();
         apply(&state, 1, ClientMsg::Set { ch: 511, v: 42 });
-        assert_eq!(state.live.lock().unwrap().faders[511], 42);
+        assert_eq!(state.live().faders[511], 42);
         assert_eq!(rx.try_recv().unwrap(), (Some(1), ServerMsg::Ch { ch: 511, v: 42 }));
 
         apply(&state, 1, ClientMsg::Set { ch: 512, v: 1 });
         assert!(rx.try_recv().is_err());
 
         apply(&state, 1, ClientMsg::Clear);
-        assert_eq!(state.live.lock().unwrap().faders[511], 0);
+        assert_eq!(state.live().faders[511], 0);
         assert!(matches!(rx.try_recv().unwrap(), (None, ServerMsg::Values { .. })));
     }
 }

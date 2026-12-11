@@ -6,7 +6,7 @@ mod ws;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use axum::Router;
 use axum::http::{StatusCode, Uri, header};
@@ -29,6 +29,12 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// The live state. A panic elsewhere while it was locked must not stop the output and every desk with it, so
+    /// a poisoned lock is taken as it is.
+    pub fn live(&self) -> MutexGuard<'_, Live> {
+        self.live.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub fn new(live: Live, project_path: PathBuf) -> Self {
         Self { live: Mutex::new(live), project_path, save_lock: Mutex::new(()), tx: broadcast::channel(1024).0 }
     }

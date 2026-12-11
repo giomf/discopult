@@ -1709,18 +1709,21 @@ fn Show(store: Store, editing: RwSignal<bool>) -> impl IntoView {
         if let Some(el) = ev.current_target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) {
             let _ = el.set_pointer_capture(ev.pointer_id());
         }
-        let target = panel.with_untracked(|p| p.widgets[i].area());
+        // gone if another desk just removed it
+        let Some(target) = panel.with_untracked(|p| p.widgets.get(i).map(Widget::area)) else { return };
         drag.set(Some(Drag { widget: i, target, fits: true }));
     };
     let drag_move = move |ev: PointerEvent| {
         let (Some(d), Some((x, y))) = (drag.get_untracked(), cell_at(&ev)) else { return };
         // pulled in at the right and the bottom, as `move_to` does
-        let (target, fits) = panel.with_untracked(|p| {
+        let Some((target, fits)) = panel.with_untracked(|p| {
+            let w = p.widgets.get(d.widget)?.area();
             let mut trial = p.clone();
             let fits = trial.move_to(d.widget, x, y);
-            let w = p.widgets[d.widget].area();
-            (Area { x: x.min(p.columns.saturating_sub(w.w)), y: y.min(p.rows.saturating_sub(w.h)), ..w }, fits)
-        });
+            Some((Area { x: x.min(p.columns.saturating_sub(w.w)), y: y.min(p.rows.saturating_sub(w.h)), ..w }, fits))
+        }) else {
+            return;
+        };
         if (target, fits) != (d.target, d.fits) {
             drag.set(Some(Drag { target, fits, ..d }));
         }

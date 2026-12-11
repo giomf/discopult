@@ -110,8 +110,25 @@ pub struct Area {
 }
 
 impl Area {
+    // u32: places come from clients, and x + w must not wrap
+    fn right(&self) -> u32 {
+        u32::from(self.x) + u32::from(self.w)
+    }
+
+    fn bottom(&self) -> u32 {
+        u32::from(self.y) + u32::from(self.h)
+    }
+
+    /// Entirely within a grid of `columns` × `rows`.
+    pub fn inside(&self, columns: u16, rows: u16) -> bool {
+        self.right() <= u32::from(columns) && self.bottom() <= u32::from(rows)
+    }
+
     pub fn overlaps(&self, other: &Area) -> bool {
-        self.x < other.x + other.w && other.x < self.x + self.w && self.y < other.y + other.h && other.y < self.y + self.h
+        u32::from(self.x) < other.right()
+            && u32::from(other.x) < self.right()
+            && u32::from(self.y) < other.bottom()
+            && u32::from(other.y) < self.bottom()
     }
 }
 
@@ -140,8 +157,7 @@ impl Panel {
     pub fn fits(&self, area: Area, except: Option<usize>) -> bool {
         area.w >= 1
             && area.h >= 1
-            && area.x + area.w <= self.columns
-            && area.y + area.h <= self.rows
+            && area.inside(self.columns, self.rows)
             && !self.widgets.iter().enumerate().any(|(j, w)| Some(j) != except && w.area().overlaps(&area))
     }
 
@@ -191,11 +207,8 @@ impl Panel {
     /// and nothing changes, if they can't all be placed.
     pub fn resize_grid(&mut self, columns: u16, rows: u16) -> bool {
         let mut trial = Panel { columns: columns.clamp(1, Self::MAX), rows: rows.clamp(1, Self::MAX), widgets: Vec::new() };
-        let (stay, moving): (Vec<Widget>, Vec<Widget>) = self
-            .widgets
-            .iter()
-            .cloned()
-            .partition(|w| w.area().x + w.area().w <= trial.columns && w.area().y + w.area().h <= trial.rows);
+        let (stay, moving): (Vec<Widget>, Vec<Widget>) =
+            self.widgets.iter().cloned().partition(|w| w.area().inside(trial.columns, trial.rows));
         trial.widgets = stay;
         for mut widget in moving {
             let (w, h) = widget.size();
@@ -215,7 +228,7 @@ impl Panel {
         }
         for (i, w) in self.widgets.iter().enumerate() {
             let a = w.area();
-            if a.w == 0 || a.h == 0 || a.x + a.w > self.columns || a.y + a.h > self.rows {
+            if a.w == 0 || a.h == 0 || !a.inside(self.columns, self.rows) {
                 return Err(format!("widget {} at {a:?} doesn't fit {}×{}", i + 1, self.columns, self.rows));
             }
             if let Some(j) = self.widgets[..i].iter().position(|o| o.area().overlaps(&a)) {
@@ -541,6 +554,9 @@ mod tests {
         assert!(p.check().is_err()); // sticks out on the right
         *p.widgets[1].at_mut() = Cell { x: 1, y: 2 };
         assert!(p.check().is_err()); // and at the bottom
+        *p.widgets[1].at_mut() = Cell { x: u16::MAX, y: u16::MAX };
+        assert!(p.check().is_err()); // so far out that x + w would wrap around to 0
+        assert!(!p.widgets[0].area().overlaps(&p.widgets[1].area()));
         *p.widgets[1].at_mut() = Cell { x: 1, y: 0 };
         p.check().unwrap();
         assert!(Panel { columns: 0, rows: 1, widgets: Vec::new() }.check().is_err());
