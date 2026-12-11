@@ -1056,6 +1056,19 @@ fn Show(store: Store, editing: RwSignal<bool>) -> impl IntoView {
                                 >
                                     "+ Solo group"
                                 </button>
+                                <span class="spacer"></span>
+                                <button
+                                    class="btn delete"
+                                    title="Remove every widget from the show"
+                                    disabled=move || panel.with(Vec::is_empty)
+                                    on:click=move |_| {
+                                        if confirm("Remove the whole show?") {
+                                            edit_widget(panel, 0, |p, _| p.clear());
+                                        }
+                                    }
+                                >
+                                    "Clear show"
+                                </button>
                             </div>
                         }
                     })
