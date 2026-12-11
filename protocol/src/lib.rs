@@ -18,7 +18,7 @@ pub enum ClientMsg {
     /// Store the current fader values of these fixtures as a scene; overwrites a scene of that name.
     SceneRecord { name: String, fixtures: Vec<String> },
     /// Store a chaser; overwrites a chaser of that name.
-    ChaserRecord { name: String, steps: Vec<Step> },
+    ChaserRecord { name: String, steps: Vec<Step>, speed: f64 },
     /// Store a pattern; overwrites a pattern of that name.
     PatternRecord { name: String, pattern: Pattern },
     /// Any function: how strongly it plays, 0 = off.
@@ -155,6 +155,8 @@ pub enum Function {
         name: String,
         #[serde(default)]
         steps: Vec<Step>,
+        /// How fast it runs: its times are divided by it, 1.0 = as programmed.
+        speed: f64,
     },
     /// A moving pattern over a row of fixtures.
     Pattern { name: String, pattern: Pattern },
@@ -173,6 +175,15 @@ impl Function {
             Function::Scene { .. } => "Scene",
             Function::Chaser { .. } => "Chaser",
             Function::Pattern { .. } => "Pattern",
+        }
+    }
+
+    /// How fast it runs, 1.0 = as programmed; a scene doesn't run.
+    pub fn speed(&self) -> f64 {
+        match self {
+            Function::Scene { .. } => 1.0,
+            Function::Chaser { speed, .. } => *speed,
+            Function::Pattern { pattern, .. } => pattern.speed,
         }
     }
 }
@@ -212,6 +223,8 @@ pub struct Pattern {
     /// `fade_out` = one right after the other, more = a pause with only the background in between.
     pub wait: f64,
     pub direction: Direction,
+    /// How fast it runs: its times are divided by it, 1.0 = as programmed.
+    pub speed: f64,
     /// What the fixtures of the row show where the block isn't; fades blend between the two. None: dark there.
     #[serde(default)]
     pub background: Option<PatternColor>,

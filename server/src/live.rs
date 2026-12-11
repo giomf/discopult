@@ -236,6 +236,11 @@ fn blend(from: &BTreeMap<String, u8>, to: &BTreeMap<String, u8>, amount: f64) ->
         .collect()
 }
 
+/// A speed the server can run: 1% to 10000% (0.01 to 100).
+pub fn check_speed(speed: f64) -> Result<(), String> {
+    if (0.01..=100.0).contains(&speed) { Ok(()) } else { Err(format!("speed {speed} must be 0.01 to 100 (1% to 10000%)")) }
+}
+
 /// A pattern the server can play; fixtures the patch doesn't have are skipped while it plays.
 pub fn check_pattern(p: &Pattern) -> Result<(), String> {
     if p.fixtures.is_empty() {
@@ -253,6 +258,7 @@ pub fn check_pattern(p: &Pattern) -> Result<(), String> {
     if p.fade_in + p.hold + p.wait <= 0.0 {
         return Err("fade in, hold and wait are all 0: the block would never stay anywhere".into());
     }
+    check_speed(p.speed)?;
     Ok(())
 }
 
@@ -325,8 +331,9 @@ impl Live {
             let start = self.started.get(f.name()).copied().unwrap_or(now);
             match f {
                 Function::Scene { .. } => layers.push(Layer { values: scene, level, since: Some(start) }),
-                Function::Chaser { steps, .. } => {
-                    let t = now.saturating_duration_since(start).as_secs_f64();
+                Function::Chaser { steps, speed, .. } => {
+                    // programmed seconds: real seconds times the speed
+                    let t = now.saturating_duration_since(start).as_secs_f64() * speed;
                     // switch channels come from the current step only, from the moment it began: they snap
                     let current = current_step(steps, t);
                     for (i, (step, env)) in steps.iter().zip(step_envelopes(steps, t)).enumerate() {
@@ -335,12 +342,12 @@ impl Live {
                         else {
                             continue;
                         };
-                        let since = current.filter(|(c, _)| *c == i).map(|(_, began)| start + Duration::from_secs_f64(began));
+                        let since = current.filter(|(c, _)| *c == i).map(|(_, began)| start + Duration::from_secs_f64(began / speed));
                         layers.push(Layer { values: &self.layers[s], level: (f64::from(level) * env).round() as u8, since });
                     }
                 }
                 Function::Pattern { pattern, .. } => {
-                    let t = now.saturating_duration_since(start).as_secs_f64();
+                    let t = now.saturating_duration_since(start).as_secs_f64() * pattern.speed;
                     let spots = pattern_spots(pattern, t);
                     // a fixture no longer in the patch is skipped
                     let fixture = |i: usize| self.fixtures.iter().find(|f| f.name == pattern.fixtures[i]);
@@ -420,17 +427,17 @@ impl Live {
     }
 
     /// Store chaser `name`, replacing a chaser of that name. Its steps must name existing scenes.
-    pub fn record_chaser(&mut self, name: &str, steps: Vec<Step>) -> Result<(), String> {
+    pub fn record_chaser(&mut self, name: &str, steps: Vec<Step>, speed: f64) -> Result<(), String> {
         let name = name.trim();
         if name.is_empty() {
             return Err("chaser name is empty".into());
         }
-        check_steps(&steps).map_err(|e| format!("chaser '{name}': {e}"))?;
+        check_steps(&steps).and(check_speed(speed)).map_err(|e| format!("chaser '{name}': {e}"))?;
         let is_scene = |n: &str| self.functions.iter().any(|f| matches!(f, Function::Scene { name, .. } if name == n));
         if let Some(s) = steps.iter().find(|s| !is_scene(&s.scene)) {
             return Err(format!("chaser '{name}': no scene '{}'", s.scene));
         }
-        self.store(Function::Chaser { name: name.to_owned(), steps })
+        self.store(Function::Chaser { name: name.to_owned(), steps, speed })
     }
 
     /// Store pattern `name`, replacing a pattern of that name. Its fixtures must be patched.
@@ -452,7 +459,19 @@ impl Live {
             Some(existing) if existing.kind() != function.kind() => {
                 return Err(format!("'{}' is already a {}", function.name(), existing.kind().to_lowercase()));
             }
-            Some(existing) => *existing = function,
+            Some(existing) => {
+                // a new speed while it runs: it goes on from where it is, faster or slower, instead of jumping
+                let (old, new) = (existing.speed(), function.speed());
+                if let Some(start) = self.started.get_mut(function.name())
+                    && old != new
+                {
+                    let now = Instant::now();
+                    if let Some(s) = now.checked_sub(now.saturating_duration_since(*start).mul_f64(old / new)) {
+                        *start = s;
+                    }
+                }
+                *existing = function
+            }
             None => self.functions.push(function),
         }
         self.relayer();
@@ -752,11 +771,11 @@ mod tests {
         live.record("blue", &["B".into()]).unwrap();
         live.clear();
 
-        assert!(live.record_chaser("chase", vec![]).is_err());
-        assert!(live.record_chaser("chase", vec![step("nope", 0.0, 1.0, 0.0)]).is_err());
-        assert!(live.record_chaser("chase", vec![step("red", -1.0, 1.0, 0.0)]).is_err());
-        assert!(live.record_chaser("red", vec![step("blue", 0.0, 1.0, 0.0)]).is_err()); // a scene's name
-        live.record_chaser(" chase ", vec![step("red", 0.0, 1.0, 0.0), step("blue", 0.0, 1.0, 0.0)]).unwrap();
+        assert!(live.record_chaser("chase", vec![], 1.0).is_err());
+        assert!(live.record_chaser("chase", vec![step("nope", 0.0, 1.0, 0.0)], 1.0).is_err());
+        assert!(live.record_chaser("chase", vec![step("red", -1.0, 1.0, 0.0)], 1.0).is_err());
+        assert!(live.record_chaser("red", vec![step("blue", 0.0, 1.0, 0.0)], 1.0).is_err()); // a scene's name
+        live.record_chaser(" chase ", vec![step("red", 0.0, 1.0, 0.0), step("blue", 0.0, 1.0, 0.0)], 1.0).unwrap();
         assert!(live.record("chase", &["A".into()]).is_err()); // and the other way round
         assert_eq!(live.functions[2].name(), "chase");
 
@@ -777,6 +796,34 @@ mod tests {
 
         assert!(live.delete("red")); // a step whose scene is gone is skipped
         assert_eq!(&at(&live, 0.5)[..4], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn speed_scales_the_times_and_a_new_speed_goes_on_without_a_jump() {
+        let mut live = live();
+        live.set(1, 255); // A Red
+        live.record("a", &["A".into()]).unwrap();
+        live.clear();
+        live.set(3, 255); // B Red
+        live.record("b", &["B".into()]).unwrap();
+        live.clear();
+        // a for 1 s, b for 2 s: a 3 s loop
+        let steps = || vec![step("a", 0.0, 1.0, 0.0), step("b", 0.0, 2.0, 0.0)];
+        assert!(live.record_chaser("chase", steps(), 0.0).is_err());
+
+        live.record_chaser("chase", steps(), 2.0).unwrap();
+        live.set_level("chase", 255);
+        let t0 = live.started["chase"];
+        let at = |live: &Live, s: f64| live.output_at(t0 + Duration::from_secs_f64(s));
+        assert_eq!(&at(&live, 0.25)[..4], &[0, 255, 0, 0]); // a
+        assert_eq!(&at(&live, 0.75)[..4], &[0, 0, 0, 255]); // already b: twice as fast
+
+        // 1.5 s into the loop at 1x: b. At 2x without care that would be 3 s, the start again (a); it stays b
+        live.record_chaser("chase", steps(), 1.0).unwrap();
+        live.started.insert("chase".into(), Instant::now() - Duration::from_millis(1500));
+        assert_eq!(&live.output()[..4], &[0, 0, 0, 255]);
+        live.record_chaser("chase", steps(), 2.0).unwrap();
+        assert_eq!(&live.output()[..4], &[0, 0, 0, 255]);
     }
 
     #[test]
@@ -814,7 +861,7 @@ mod tests {
         live.record("red", &["A".into()]).unwrap();
         live.record("blue", &["B".into()]).unwrap();
         live.clear();
-        live.record_chaser("chase", vec![step("red", 0.0, 1.0, 0.0), step("blue", 0.0, 1.0, 0.0)]).unwrap();
+        live.record_chaser("chase", vec![step("red", 0.0, 1.0, 0.0), step("blue", 0.0, 1.0, 0.0)], 1.0).unwrap();
         live.panel = vec![
             Widget::Button { label: String::new(), function: "red".into(), flash: false, color: String::new() },
             Widget::Solo {
@@ -877,7 +924,7 @@ mod tests {
         // a chaser: the strobe snaps to the current step's value as soon as the step begins, even while it fades in
         live.set_level("fast", 0);
         live.set_level("open", 0);
-        live.record_chaser("chase", vec![step("fast", 0.5, 0.5, 0.0), step("open", 0.5, 0.5, 0.0)]).unwrap();
+        live.record_chaser("chase", vec![step("fast", 0.5, 0.5, 0.0), step("open", 0.5, 0.5, 0.0)], 1.0).unwrap();
         live.set_level("chase", 255);
         let t0 = live.started["chase"];
         let at = |live: &Live, s: f64| live.output_at(t0 + Duration::from_secs_f64(s));
@@ -901,6 +948,7 @@ mod tests {
             wait: 0.0,
             fade_out: fade,
             direction,
+            speed: 1.0,
             background: None,
         }
     }

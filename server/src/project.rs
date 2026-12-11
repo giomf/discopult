@@ -172,8 +172,10 @@ fn check_functions(functions: &[Function], fixtures: &[Fixture]) -> anyhow::Resu
                     log::warn!("scene '{name}': not in the patch, skipped: {}", missing.join(", "));
                 }
             }
-            Function::Chaser { steps, .. } => {
-                crate::live::check_steps(steps).map_err(|e| anyhow::anyhow!("chaser '{name}': {e}"))?;
+            Function::Chaser { steps, speed, .. } => {
+                crate::live::check_steps(steps)
+                    .and(crate::live::check_speed(*speed))
+                    .map_err(|e| anyhow::anyhow!("chaser '{name}': {e}"))?;
                 let is_scene = |n: &str| functions.iter().any(|f| matches!(f, Function::Scene { name, .. } if name == n));
                 let missing: Vec<&str> = steps.iter().map(|s| s.scene.as_str()).filter(|n| !is_scene(n)).collect();
                 if !missing.is_empty() {
@@ -208,7 +210,8 @@ pub fn save(path: &Path, functions: &[Function], panel: &[Widget], fixtures: &[F
         table.insert("name", value(function.name()));
         match function {
             Function::Scene { values: scene, .. } => table.insert("values", Item::Table(scene_table(scene, fixtures))),
-            Function::Chaser { steps, .. } => {
+            Function::Chaser { steps, speed, .. } => {
+                table.insert("speed", value(*speed));
                 // [[function.steps]] blocks; times rounded to ms so the file doesn't show float noise
                 let mut list = ArrayOfTables::new();
                 for s in steps {
@@ -281,6 +284,7 @@ fn pattern_table(p: &discopult_protocol::Pattern) -> toml_edit::Table {
     table.insert("wait", value(ms(p.wait)));
     let direction = serde_json::to_value(p.direction).expect("Direction serializes");
     table.insert("direction", value(direction.as_str().expect("unit variant")));
+    table.insert("speed", value(p.speed));
     if let Some(background) = &p.background {
         table.insert("background", Item::Table(color_table(background)));
     }
@@ -392,7 +396,7 @@ mod tests {
         values.entry("LED 1".into()).or_default().extend([("c2".to_string(), 255), ("c0".to_string(), 9)]);
         let scene = Function::Scene { name: "Red wash".into(), values };
         let step = discopult_protocol::Step { scene: "Red wash".into(), fade_in: 0.1, hold: 1.0, fade_out: 0.0 };
-        let chaser = Function::Chaser { name: "Chase".into(), steps: vec![step] };
+        let chaser = Function::Chaser { name: "Chase".into(), steps: vec![step], speed: 2.0 };
         let red = discopult_protocol::PatternColor { mix: [("Red".into(), 255), ("UV".into(), 40)].into() };
         let pattern = discopult_protocol::Pattern {
             fixtures: vec!["LED 1".into()],
@@ -403,6 +407,7 @@ mod tests {
             fade_in: 0.1,
             fade_out: 0.5,
             direction: discopult_protocol::Direction::Bounce,
+            speed: 1.5,
             background: Some(discopult_protocol::PatternColor { mix: [("Blue".into(), 60)].into() }),
         };
         let pattern = Function::Pattern { name: "Run".into(), pattern };
@@ -422,9 +427,10 @@ mod tests {
         assert!(text.contains("type = \"scene\"\nname = \"Red wash\""), "unexpected function format:\n{text}");
         assert!(text.contains(r#""LED 1" = { c0 = 9, c2 = 255 }"#), "unexpected scene format:\n{text}");
         let project: Project = parse(&path).unwrap();
+        assert!(text.contains("name = \"Chase\"\nspeed = 2.0\n"), "chaser speed missing:\n{text}");
         assert!(text.contains("[[function.steps]]\nscene = \"Red wash\"\nfade_in = 0.1\nhold = 1.0\nfade_out = 0.0"), "unexpected chaser format:\n{text}");
         assert!(
-            text.contains("[function.pattern]\nfixtures = [\"LED 1\"]\nlit = 1\nfade_in = 0.1\nhold = 0.25\nfade_out = 0.5\nwait = 3.0\ndirection = \"bounce\"\n\n[function.pattern.background]\nmix = { Blue = 60 }\n\n[[function.pattern.colors]]\nmix = { Red = 255, UV = 40 }"),
+            text.contains("[function.pattern]\nfixtures = [\"LED 1\"]\nlit = 1\nfade_in = 0.1\nhold = 0.25\nfade_out = 0.5\nwait = 3.0\ndirection = \"bounce\"\nspeed = 1.5\n\n[function.pattern.background]\nmix = { Blue = 60 }\n\n[[function.pattern.colors]]\nmix = { Red = 255, UV = 40 }"),
             "unexpected pattern format:\n{text}"
         );
         assert_eq!(project.function, functions);

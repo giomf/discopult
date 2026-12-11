@@ -129,7 +129,7 @@ struct Edit {
 enum Draft {
     /// The fixtures whose faders go into the scene.
     Scene { fixtures: BTreeSet<String> },
-    Chaser { steps: Vec<Step> },
+    Chaser { steps: Vec<Step>, speed: f64 },
     Pattern { pattern: Pattern },
 }
 
@@ -140,7 +140,7 @@ impl Draft {
     /// An empty draft of a type from `KINDS`.
     fn new(kind: &str) -> Self {
         match kind {
-            "Chaser" => Draft::Chaser { steps: Vec::new() },
+            "Chaser" => Draft::Chaser { steps: Vec::new(), speed: 1.0 },
             "Pattern" => Draft::Pattern {
                 pattern: Pattern {
                     fixtures: Vec::new(),
@@ -152,6 +152,7 @@ impl Draft {
                     wait: 0.0,
                     background: None,
                     direction: Direction::Forward,
+                    speed: 1.0,
                 },
             },
             _ => Draft::Scene { fixtures: BTreeSet::new() },
@@ -161,7 +162,7 @@ impl Draft {
     fn of(function: &Function) -> Self {
         match function {
             Function::Scene { values, .. } => Draft::Scene { fixtures: values.keys().cloned().collect() },
-            Function::Chaser { steps, .. } => Draft::Chaser { steps: steps.clone() },
+            Function::Chaser { steps, speed, .. } => Draft::Chaser { steps: steps.clone(), speed: *speed },
             Function::Pattern { pattern, .. } => Draft::Pattern { pattern: pattern.clone() },
         }
     }
@@ -206,7 +207,7 @@ impl Draft {
     fn valid(&self, scenes: &[String]) -> bool {
         match self {
             Draft::Scene { fixtures } => !fixtures.is_empty(),
-            Draft::Chaser { steps } => {
+            Draft::Chaser { steps, .. } => {
                 !steps.is_empty()
                     && steps.iter().all(|s| scenes.contains(&s.scene) && [s.fade_in, s.hold, s.fade_out].iter().all(|t| *t >= 0.0))
                     && steps.iter().map(|s| s.fade_in + s.hold).sum::<f64>() > 0.0
@@ -217,8 +218,56 @@ impl Draft {
             }
         }
     }
+
+    /// How fast a chaser or pattern runs, 1.0 = as programmed; None for a scene.
+    fn speed(&self) -> Option<f64> {
+        match self {
+            Draft::Scene { .. } => None,
+            Draft::Chaser { speed, .. } => Some(*speed),
+            Draft::Pattern { pattern } => Some(pattern.speed),
+        }
+    }
+
+    fn set_speed(&mut self, value: f64) {
+        match self {
+            Draft::Scene { .. } => {}
+            Draft::Chaser { speed, .. } => *speed = value,
+            Draft::Pattern { pattern } => pattern.speed = value,
+        }
+    }
 }
 
+/// Speed of the chaser or pattern being edited as a factor (1 = as programmed, 1.5 = half again as fast); applied on
+/// Enter or leaving the field, kept within 0.01-100. Not a number: the old value again.
+fn speed_field(edit: RwSignal<Option<Edit>>) -> impl IntoView {
+    // shown with up to two decimals, without float noise
+    let speed = move || {
+        let s = edit.with(|e| e.as_ref().and_then(|e| e.draft.speed())).unwrap_or(1.0);
+        ((s * 100.0).round() / 100.0).to_string()
+    };
+    view! {
+        <label>
+            "Speed"
+            <input
+                type="number"
+                min="0.01"
+                max="100"
+                step="0.05"
+                inputmode="decimal"
+                prop:value=speed
+                on:focus={|ev| event_target::<HtmlInputElement>(&ev).select()}
+                on:change={move |ev| match event_target_value(&ev).trim().parse::<f64>() {
+                    Ok(v) if v.is_finite() => edit.update(|e| {
+                        if let Some(e) = e {
+                            e.draft.set_speed(v.clamp(0.01, 100.0));
+                        }
+                    }),
+                    _ => event_target::<HtmlInputElement>(&ev).set_value(&speed()),
+                }}
+            />
+        </label>
+    }
+}
 /// Program: build looks and functions. Show: play them (virtual console, later).
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -752,8 +801,9 @@ fn summary(function: &Function) -> String {
     let count = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
     match function {
         Function::Scene { values, .. } => count(values.len(), "fixture"),
-        Function::Chaser { steps, .. } => {
-            let loop_time: f64 = steps.iter().map(|s| s.fade_in + s.hold).sum();
+        Function::Chaser { steps, speed, .. } => {
+            // real seconds: at 200 % a loop takes half its programmed time
+            let loop_time: f64 = steps.iter().map(|s| s.fade_in + s.hold).sum::<f64>() / speed;
             format!("{} · {} s", count(steps.len(), "step"), (loop_time * 10.0).round() / 10.0)
         }
         Function::Pattern { pattern: p, .. } => {
@@ -919,7 +969,7 @@ fn Editor(edit: RwSignal<Option<Edit>>, store: Store) -> impl IntoView {
             }
             send(&match draft {
                 Draft::Scene { fixtures } => ClientMsg::SceneRecord { name, fixtures: fixtures.into_iter().collect() },
-                Draft::Chaser { steps } => ClientMsg::ChaserRecord { name, steps },
+                Draft::Chaser { steps, speed } => ClientMsg::ChaserRecord { name, steps, speed },
                 Draft::Pattern { pattern } => ClientMsg::PatternRecord { name, pattern },
             });
             send(&ClientMsg::EditEnd); // after the record: one socket keeps the order
@@ -1042,7 +1092,7 @@ fn SceneEditor(edit: RwSignal<Option<Edit>>, store: Store) -> impl IntoView {
 /// Change the steps of the chaser being edited; nothing if it isn't one.
 fn update_steps(edit: RwSignal<Option<Edit>>, f: impl FnOnce(&mut Vec<Step>)) {
     edit.update(|e| {
-        if let Some(Edit { draft: Draft::Chaser { steps }, .. }) = e {
+        if let Some(Edit { draft: Draft::Chaser { steps, .. }, .. }) = e {
             f(steps);
         }
     })
@@ -1051,7 +1101,7 @@ fn update_steps(edit: RwSignal<Option<Edit>>, f: impl FnOnce(&mut Vec<Step>)) {
 /// Read step `i` of the chaser being edited, or the default if there is none.
 fn step_value<T: Default>(edit: RwSignal<Option<Edit>>, i: usize, f: impl FnOnce(&Step) -> T) -> T {
     edit.with(|e| match e {
-        Some(Edit { draft: Draft::Chaser { steps }, .. }) => steps.get(i).map(f).unwrap_or_default(),
+        Some(Edit { draft: Draft::Chaser { steps, .. }, .. }) => steps.get(i).map(f).unwrap_or_default(),
         _ => T::default(),
     })
 }
@@ -1062,7 +1112,7 @@ fn StepsEditor(edit: RwSignal<Option<Edit>>, scenes: Memo<Vec<String>>) -> impl 
     // Memo: rows are rebuilt only when steps are added or removed, so a field keeps focus while typing
     let count = Memo::new(move |_| {
         edit.with(|e| match e {
-            Some(Edit { draft: Draft::Chaser { steps }, .. }) => steps.len(),
+            Some(Edit { draft: Draft::Chaser { steps, .. }, .. }) => steps.len(),
             _ => 0,
         })
     });
@@ -1169,6 +1219,10 @@ fn StepsEditor(edit: RwSignal<Option<Edit>>, scenes: Memo<Vec<String>>) -> impl 
     };
 
     view! {
+        <section class="ed-section">
+        <h3>"Run"</h3>
+        <div class="ed-content run-settings">{speed_field(edit)}</div>
+        </section>
         <section class="ed-section">
         <h3>"Steps " <span class="count">{move || count.get()}</span></h3>
         <div class="ed-content steps-wrap">
@@ -1351,7 +1405,7 @@ fn PatternEditor(edit: RwSignal<Option<Edit>>, fixtures: RwSignal<Vec<Fixture>>)
         <FixturePicker edit=edit fixtures=fixtures />
         <section class="ed-section">
         <h3>"Run"</h3>
-        <div class="ed-content pattern-settings">
+        <div class="ed-content run-settings">
             <label>
                 "Lit"
                 <input
@@ -1374,6 +1428,7 @@ fn PatternEditor(edit: RwSignal<Option<Edit>>, fixtures: RwSignal<Vec<Fixture>>)
             {pattern_number(edit, "Hold s", "0.05", |p| p.hold, |p, v| p.hold = v)}
             {pattern_number(edit, "Fade out s", "0.05", |p| p.fade_out, |p, v| p.fade_out = v)}
             {pattern_number(edit, "Wait s", "0.05", |p| p.wait, |p, v| p.wait = v)}
+            {speed_field(edit)}
             <label>
                 "Direction"
                 <select on:change=move |ev| {
@@ -1442,7 +1497,7 @@ fn FunctionStrip(function: Function, levels: RwSignal<Levels>, edit: RwSignal<Op
     let draft = Draft::of(&function);
     let details = match &draft {
         Draft::Scene { fixtures } => format!("Fixtures: {}", fixtures.iter().cloned().collect::<Vec<_>>().join(", ")),
-        Draft::Chaser { steps } => format!("Steps: {}", steps.iter().map(|s| s.scene.as_str()).collect::<Vec<_>>().join(" → ")),
+        Draft::Chaser { steps, .. } => format!("Steps: {}", steps.iter().map(|s| s.scene.as_str()).collect::<Vec<_>>().join(" → ")),
         Draft::Pattern { pattern: p } => format!(
             "Fixtures: {}\nColours: {}",
             p.fixtures.join(" → "),
