@@ -150,8 +150,7 @@ nav button.active { color: var(--fg); border-color: var(--accent); }
   margin: 6px 0 0; color: var(--muted); font-size: 0.75rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em;
 }
 .ed-content { min-width: 0; display: flex; flex-direction: column; gap: 8px; }
-nav.ed-content, .ed-content.run-settings { flex-direction: row; flex-wrap: wrap; }
-.ed-content.run-settings { align-items: center; gap: 6px 16px; }
+nav.ed-content { flex-direction: row; flex-wrap: wrap; }
 @media (max-width: 800px) {
   .ed-section { grid-template-columns: minmax(0, 1fr); gap: 6px; }
   .ed-section > h3 { margin: 0; }
@@ -182,10 +181,21 @@ nav.ed-content, .ed-content.run-settings { flex-direction: row; flex-wrap: wrap;
 .step-head { display: flex; align-items: center; gap: 8px; }
 .step-no { color: var(--muted); font-variant-numeric: tabular-nums; min-width: 1.2em; }
 .step select { width: 100%; min-width: 0; padding: 4px; font: inherit; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 4px; }
-.step-times { display: flex; flex-direction: column; gap: 4px; color: var(--muted); font-size: 0.85rem; }
-.step-times label { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
-.step-times input { width: 52px; padding: 2px 4px; font: inherit; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 4px; }
-.step-times input:focus, .step select:focus { outline: none; border-color: var(--accent); }
+.step-times { color: var(--muted); font-size: 0.85rem; }
+.step select:focus { outline: none; border-color: var(--accent); }
+/* number with a slider: label, slider, field in a row; in the narrow step cards label and field on top, the slider
+   under them */
+.sliders { display: flex; flex-direction: column; gap: 6px; max-width: 560px; }
+.slider-field { display: grid; grid-template-columns: 6.5em minmax(0, 1fr) 64px; align-items: center; gap: 8px; color: var(--muted); font-size: 0.85rem; }
+.slider-field input[type="range"] { width: 100%; min-width: 0; margin: 0; accent-color: var(--accent); }
+.slider-field input[type="number"] {
+  width: 100%; padding: 2px 4px; font: inherit; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 4px;
+}
+.slider-field input[type="number"]:focus { outline: none; border-color: var(--accent); }
+.sliders.compact .slider-field { grid-template-columns: minmax(0, 1fr) 52px; grid-template-areas: "label number" "slider slider"; row-gap: 2px; }
+.sliders.compact .slider-label { grid-area: label; }
+.sliders.compact input[type="range"] { grid-area: slider; }
+.sliders.compact input[type="number"] { grid-area: number; }
 .editor input[type="text"] {
   width: 100%; padding: 6px 8px; font: inherit;
   background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 4px;
@@ -194,17 +204,18 @@ nav.ed-content, .ed-content.run-settings { flex-direction: row; flex-wrap: wrap;
    colour channel tinted in its light */
 .run-settings { display: flex; flex-wrap: wrap; gap: 6px 16px; color: var(--muted); font-size: 0.85rem; }
 .run-settings label { display: flex; align-items: center; gap: 6px; }
-.run-settings input, .run-settings select {
+.run-settings select {
   padding: 2px 4px; font: inherit; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 4px;
 }
-.run-settings input { width: 60px; }
-.run-settings input:focus, .run-settings select:focus { outline: none; border-color: var(--accent); }
+.run-settings select:focus { outline: none; border-color: var(--accent); }
 .swatch { width: 18px; height: 18px; border-radius: 50%; border: 1px solid var(--border); }
 .emitters { display: flex; flex-direction: column; gap: 2px; font-size: 0.8rem; color: var(--muted); }
 .emitter { display: grid; grid-template-columns: 4.5em 1fr 2.2em; align-items: center; gap: 4px; }
 .emitter span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .emitter input { width: 100%; min-width: 0; accent-color: var(--c); }
 .emitter .count { text-align: right; }
+.step.color-card { flex-basis: 260px; } /* wider than a chaser step: room for the colour sliders */
+.color-card .emitters { gap: 6px; }
 
 /* Show mode: a grid of widgets; buttons 1 tile, faders 1 wide and 2 high, solo groups a full row */
 .show { display: flex; flex-direction: column; gap: 12px; padding: 12px 16px; }

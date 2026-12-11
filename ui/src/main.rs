@@ -237,37 +237,101 @@ impl Draft {
     }
 }
 
-/// Speed of the chaser or pattern being edited as a factor (1 = as programmed, 1.5 = half again as fast); applied on
-/// Enter or leaving the field, kept within 0.01-100. Not a number: the old value again.
-fn speed_field(edit: RwSignal<Option<Edit>>) -> impl IntoView {
-    // shown with up to two decimals, without float noise
-    let speed = move || {
-        let s = edit.with(|e| e.as_ref().and_then(|e| e.draft.speed())).unwrap_or(1.0);
-        ((s * 100.0).round() / 100.0).to_string()
-    };
-    view! {
-        <label>
-            "Speed"
-            <input
-                type="number"
-                min="0.01"
-                max="100"
-                step="0.05"
-                inputmode="decimal"
-                prop:value=speed
-                on:focus={|ev| event_target::<HtmlInputElement>(&ev).select()}
-                on:change={move |ev| match event_target_value(&ev).trim().parse::<f64>() {
-                    Ok(v) if v.is_finite() => edit.update(|e| {
-                        if let Some(e) = e {
-                            e.draft.set_speed(v.clamp(0.01, 100.0));
-                        }
-                    }),
-                    _ => event_target::<HtmlInputElement>(&ev).set_value(&speed()),
-                }}
-            />
-        </label>
+/// How a slider spreads its values: fine where small values matter, coarse at the top.
+#[derive(Clone, Copy, PartialEq)]
+enum Scale {
+    /// Seconds 0 to the given maximum, squared: a quarter of the way is a sixteenth of the maximum.
+    Seconds(f64),
+    /// From the first to the second value logarithmically: the middle is their geometric mean (0.1-10 → 1).
+    /// Rounded to 0.05.
+    Log(f64, f64),
+    /// Whole numbers from the first to the second, evenly.
+    Whole(f64, f64),
+}
+
+impl Scale {
+    /// Slider position 0.0-1.0 for `v`; values beyond the range pin the slider at its end.
+    fn position(self, v: f64) -> f64 {
+        let p = match self {
+            Scale::Seconds(max) => (v / max).max(0.0).sqrt(),
+            Scale::Log(min, max) => (v / min).ln() / (max / min).ln(),
+            Scale::Whole(min, max) if max > min => (v - min) / (max - min),
+            Scale::Whole(..) => 0.0,
+        };
+        if p.is_finite() { p.clamp(0.0, 1.0) } else { 0.0 }
+    }
+
+    /// The value at slider position `p` (0.0-1.0), rounded to steps that make sense for it.
+    fn value(self, p: f64) -> f64 {
+        // to the step, then to hundredths, so no float noise like 1.9000000000000001 gets stored
+        let round = |v: f64, step: f64| ((v / step).round() * step * 100.0).round() / 100.0;
+        match self {
+            Scale::Seconds(max) => {
+                let v = max * p * p;
+                round(v, if v < 1.0 { 0.05 } else if v < 10.0 { 0.1 } else { 0.5 })
+            }
+            Scale::Log(min, max) => round(min * (max / min).powf(p), 0.05),
+            Scale::Whole(min, max) => (min + (max - min) * p).round(),
+        }
     }
 }
+
+/// A number with a slider beside it: the slider for quick changes (see `Scale`), the field for exact ones, applied
+/// on Enter or leaving it. Not a number in the field: the old value again. `on_change` gets the raw number and
+/// keeps it in range.
+#[component]
+fn SliderField(
+    label: &'static str,
+    #[prop(into)] scale: Signal<Scale>,
+    #[prop(into)] value: Signal<f64>,
+    on_change: Callback<f64>,
+) -> impl IntoView {
+    // shown with up to two decimals, without float noise
+    let shown = move || ((value.get() * 100.0).round() / 100.0).to_string();
+    view! {
+        <div class="slider-field">
+            <span class="slider-label">{label}</span>
+            <input
+                type="range"
+                min="0"
+                max="1000"
+                step="1"
+                aria-label=label
+                prop:value=move || (scale.get().position(value.get()) * 1000.0).round().to_string()
+                on:input=move |ev| {
+                    let p = event_target_value(&ev).parse::<f64>().unwrap_or(0.0) / 1000.0;
+                    on_change.run(scale.get_untracked().value(p));
+                }
+            />
+            <input
+                type="number"
+                inputmode="decimal"
+                aria-label=label
+                prop:value=shown
+                on:focus={|ev| event_target::<HtmlInputElement>(&ev).select()}
+                on:change={move |ev| match event_target_value(&ev).trim().parse::<f64>() {
+                    Ok(v) if v.is_finite() => on_change.run(v),
+                    _ => event_target::<HtmlInputElement>(&ev).set_value(&shown()),
+                }}
+            />
+        </div>
+    }
+}
+
+/// Speed of the chaser or pattern being edited as a factor (1 = as programmed, 1.5 = half again as fast), kept
+/// within 0.01-100.
+fn speed_field(edit: RwSignal<Option<Edit>>) -> impl IntoView {
+    let speed = Signal::derive(move || edit.with(|e| e.as_ref().and_then(|e| e.draft.speed())).unwrap_or(1.0));
+    let set = Callback::new(move |v: f64| {
+        edit.update(|e| {
+            if let Some(e) = e {
+                e.draft.set_speed(v.clamp(0.01, 100.0));
+            }
+        })
+    });
+    view! { <SliderField label="Speed" scale=Scale::Log(0.1, 10.0) value=speed on_change=set /> }
+}
+
 /// Program: build looks and functions. Show: play them (virtual console, later).
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -1146,24 +1210,9 @@ fn StepsEditor(edit: RwSignal<Option<Edit>>, scenes: Memo<Vec<String>>) -> impl 
                 .collect_view()
         };
         let time = move |label: &'static str, get: fn(&Step) -> f64, set: fn(&mut Step, f64)| {
-            view! {
-                <label>
-                    {label}
-                    <input
-                        type="number"
-                        min="0"
-                        step="0.1"
-                        inputmode="decimal"
-                        prop:value=move || step_value(edit, i, get).to_string()
-                        on:focus={|ev| event_target::<HtmlInputElement>(&ev).select()}
-                        // applied on Enter or leaving the field; not a time: show the old value again
-                        on:change={move |ev| match event_target_value(&ev).trim().parse::<f64>() {
-                            Ok(t) if t.is_finite() => update_steps(edit, |steps| set(&mut steps[i], t.max(0.0))),
-                            _ => event_target::<HtmlInputElement>(&ev).set_value(&step_value(edit, i, get).to_string()),
-                        }}
-                    />
-                </label>
-            }
+            let value = Signal::derive(move || step_value(edit, i, get));
+            let on_change = Callback::new(move |t: f64| update_steps(edit, |steps| set(&mut steps[i], t.max(0.0))));
+            view! { <SliderField label=label scale=Scale::Seconds(30.0) value=value on_change=on_change /> }
         };
         view! {
             <div class="step">
@@ -1209,7 +1258,7 @@ fn StepsEditor(edit: RwSignal<Option<Edit>>, scenes: Memo<Vec<String>>) -> impl 
                 >
                     {options}
                 </select>
-                <div class="step-times">
+                <div class="step-times sliders compact">
                     {time("in", |s| s.fade_in, |s, t| s.fade_in = t)}
                     {time("hold", |s| s.hold, |s, t| s.hold = t)}
                     {time("out", |s| s.fade_out, |s, t| s.fade_out = t)}
@@ -1221,7 +1270,7 @@ fn StepsEditor(edit: RwSignal<Option<Edit>>, scenes: Memo<Vec<String>>) -> impl 
     view! {
         <section class="ed-section">
         <h3>"Run"</h3>
-        <div class="ed-content run-settings">{speed_field(edit)}</div>
+        <div class="ed-content sliders">{speed_field(edit)}</div>
         </section>
         <section class="ed-section">
         <h3>"Steps " <span class="count">{move || count.get()}</span></h3>
@@ -1290,31 +1339,17 @@ fn mix_css(mix: &std::collections::BTreeMap<String, u8>, emitters: &[(String, St
     format!("#{r:02x}{g:02x}{b:02x}")
 }
 
-/// A number field in the pattern editor, applied on Enter or leaving it; not a valid number shows the old value again.
-fn pattern_number(
+/// A time of the pattern being edited, in seconds, as a slider field; kept at 0 or more.
+fn pattern_time(
     edit: RwSignal<Option<Edit>>,
     label: &'static str,
-    step: &'static str,
+    scale: Scale,
     get: fn(&Pattern) -> f64,
     set: fn(&mut Pattern, f64),
 ) -> impl IntoView {
-    view! {
-        <label>
-            {label}
-            <input
-                type="number"
-                min="0"
-                step=step
-                inputmode="decimal"
-                prop:value=move || pattern_value(edit, get).to_string()
-                on:focus={|ev| event_target::<HtmlInputElement>(&ev).select()}
-                on:change={move |ev| match event_target_value(&ev).trim().parse::<f64>() {
-                    Ok(v) if v.is_finite() && v >= 0.0 => update_pattern(edit, |p| set(p, v)),
-                    _ => event_target::<HtmlInputElement>(&ev).set_value(&pattern_value(edit, get).to_string()),
-                }}
-            />
-        </label>
-    }
+    let value = Signal::derive(move || pattern_value(edit, get));
+    let on_change = Callback::new(move |v: f64| update_pattern(edit, |p| set(p, v.max(0.0))));
+    view! { <SliderField label=label scale=scale value=value on_change=on_change /> }
 }
 
 /// Pattern editor part: the row of fixtures in order, the colours (one per lap) as mixes of the colour channels the
@@ -1372,7 +1407,7 @@ fn PatternEditor(edit: RwSignal<Option<Edit>>, fixtures: RwSignal<Vec<Fixture>>)
                 .collect_view()
         };
         view! {
-            <div class="step">
+            <div class="step color-card">
                 <div class="step-head">
                     <span class="step-no">{slot.map(|i| i + 1)}</span>
                     <span class="swatch" style=swatch></span>
@@ -1405,45 +1440,39 @@ fn PatternEditor(edit: RwSignal<Option<Edit>>, fixtures: RwSignal<Vec<Fixture>>)
         <FixturePicker edit=edit fixtures=fixtures />
         <section class="ed-section">
         <h3>"Run"</h3>
-        <div class="ed-content run-settings">
-            <label>
-                "Lit"
-                <input
-                    type="number"
-                    min="1"
-                    step="1"
-                    inputmode="numeric"
-                    prop:value=move || pattern_value(edit, |p| p.lit).to_string()
-                    on:focus={|ev| event_target::<HtmlInputElement>(&ev).select()}
-                    on:change={move |ev| {
-                        let max = pattern_value(edit, |p| p.fixtures.len()).max(1);
-                        match event_target_value(&ev).trim().parse::<usize>() {
-                            Ok(v) if v >= 1 => update_pattern(edit, |p| p.lit = v.min(max) as u16),
-                            _ => event_target::<HtmlInputElement>(&ev).set_value(&pattern_value(edit, |p| p.lit).to_string()),
-                        }
-                    }}
+        <div class="ed-content">
+            <div class="run-settings">
+                <label>
+                    "Direction"
+                    <select on:change=move |ev| {
+                        let d = match event_target_value(&ev).as_str() {
+                            "backward" => Direction::Backward,
+                            "bounce" => Direction::Bounce,
+                            _ => Direction::Forward,
+                        };
+                        update_pattern(edit, |p| p.direction = d);
+                    }>
+                        <option value="forward" selected=move || direction() == Direction::Forward>"Forward"</option>
+                        <option value="backward" selected=move || direction() == Direction::Backward>"Backward"</option>
+                        <option value="bounce" selected=move || direction() == Direction::Bounce>"Bounce"</option>
+                    </select>
+                </label>
+            </div>
+            <div class="sliders">
+                <SliderField
+                    label="Lit"
+                    scale=Signal::derive(move || Scale::Whole(1.0, pattern_value(edit, |p| p.fixtures.len()).max(1) as f64))
+                    value=Signal::derive(move || f64::from(pattern_value(edit, |p| p.lit)))
+                    on_change=Callback::new(move |v: f64| {
+                        update_pattern(edit, |p| p.lit = v.round().clamp(1.0, p.fixtures.len().max(1) as f64) as u16)
+                    })
                 />
-            </label>
-            {pattern_number(edit, "Fade in s", "0.05", |p| p.fade_in, |p, v| p.fade_in = v)}
-            {pattern_number(edit, "Hold s", "0.05", |p| p.hold, |p, v| p.hold = v)}
-            {pattern_number(edit, "Fade out s", "0.05", |p| p.fade_out, |p, v| p.fade_out = v)}
-            {pattern_number(edit, "Wait s", "0.05", |p| p.wait, |p, v| p.wait = v)}
-            {speed_field(edit)}
-            <label>
-                "Direction"
-                <select on:change=move |ev| {
-                    let d = match event_target_value(&ev).as_str() {
-                        "backward" => Direction::Backward,
-                        "bounce" => Direction::Bounce,
-                        _ => Direction::Forward,
-                    };
-                    update_pattern(edit, |p| p.direction = d);
-                }>
-                    <option value="forward" selected=move || direction() == Direction::Forward>"Forward"</option>
-                    <option value="backward" selected=move || direction() == Direction::Backward>"Backward"</option>
-                    <option value="bounce" selected=move || direction() == Direction::Bounce>"Bounce"</option>
-                </select>
-            </label>
+                {pattern_time(edit, "Fade in s", Scale::Seconds(30.0), |p| p.fade_in, |p, v| p.fade_in = v)}
+                {pattern_time(edit, "Hold s", Scale::Seconds(30.0), |p| p.hold, |p, v| p.hold = v)}
+                {pattern_time(edit, "Fade out s", Scale::Seconds(30.0), |p| p.fade_out, |p, v| p.fade_out = v)}
+                {pattern_time(edit, "Wait s", Scale::Seconds(60.0), |p| p.wait, |p, v| p.wait = v)}
+                {speed_field(edit)}
+            </div>
         </div>
         </section>
         <section class="ed-section">
@@ -2093,5 +2122,32 @@ fn Fader(
             </button>
             <span class="ch" title=title>{label}</span>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Scale;
+
+    #[test]
+    fn scales_are_fine_low_coarse_high_and_round_trip() {
+        let s = Scale::Seconds(30.0);
+        assert_eq!(s.value(0.0), 0.0);
+        assert_eq!(s.value(0.25), 1.9); // a quarter of the way: about 2 s (1.875, rounded to 0.1 s)
+        assert_eq!(s.value(0.1), 0.3); // fine steps down low
+        assert_eq!(s.value(1.0), 30.0);
+        assert_eq!(s.value(s.position(7.5)), 7.5); // the slider lands back on a value it shows
+        assert_eq!(s.position(45.0), 1.0); // beyond the range: pinned at the end
+
+        let speed = Scale::Log(0.1, 10.0);
+        assert_eq!(speed.value(0.5), 1.0); // as programmed in the middle
+        assert_eq!(speed.value(0.0), 0.1);
+        assert_eq!(speed.value(1.0), 10.0);
+        assert_eq!(speed.value(0.75), 3.15); // 3.162…, in steps of 0.05
+        assert_eq!(speed.position(0.01), 0.0); // typed below the range: pinned at the start
+
+        let lit = Scale::Whole(1.0, 8.0);
+        assert_eq!(lit.value(0.5), 5.0); // 4.5 rounds up
+        assert_eq!(Scale::Whole(1.0, 1.0).position(1.0), 0.0); // one fixture: no division by zero
     }
 }
