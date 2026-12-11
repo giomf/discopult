@@ -2,8 +2,8 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 use discopult_protocol::{
-    ChannelKind, ClientMsg, Direction, Fixture, Function, Levels, Pattern, PatternColor, ServerMsg, SoloButton, Step, UNIVERSE,
-    Widget,
+    Area, Cell, ChannelKind, ClientMsg, Direction, Fixture, Function, Levels, Panel, Pattern, PatternColor, ServerMsg, SoloButton, Step,
+    UNIVERSE, Widget,
 };
 use leptos::callback::{Callable, Callback};
 use leptos::ev::{MouseEvent, PointerEvent};
@@ -53,7 +53,7 @@ struct Store {
     master: RwSignal<u8>,
     blackout: RwSignal<bool>,
     /// The Show panel.
-    panel: RwSignal<Vec<Widget>>,
+    panel: RwSignal<Panel>,
 }
 
 // shortcut: no auto-reconnect, the status shows "offline" and the user reloads; add backoff reconnect later
@@ -83,7 +83,7 @@ fn connect(store: Store, online: RwSignal<bool>) {
             }
             Ok(ServerMsg::Master { level }) => store.master.set(level),
             Ok(ServerMsg::Blackout { on }) => store.blackout.set(on),
-            Ok(ServerMsg::Panel { widgets }) => store.panel.set(widgets),
+            Ok(ServerMsg::Panel { panel }) => store.panel.set(panel),
             Ok(ServerMsg::Ch { ch, v }) => {
                 if let Some(sig) = store.chans.get(usize::from(ch)) {
                     sig.set(v);
@@ -358,7 +358,7 @@ fn App() -> impl IntoView {
         output: RwSignal::new(vec![0; UNIVERSE]),
         master: RwSignal::new(255),
         blackout: RwSignal::new(false),
-        panel: RwSignal::new(Vec::new()),
+        panel: RwSignal::new(Panel::new()),
     };
     let online = RwSignal::new(false);
     let mode = RwSignal::new(Mode::Program);
@@ -1569,10 +1569,29 @@ fn set_level(levels: RwSignal<Levels>, function: &str, level: u8) {
     send(&ClientMsg::FunctionLevel { name: function.to_owned(), level });
 }
 
-/// Change widget `i` of the panel, here and on the server (which saves it).
-fn edit_widget(panel: RwSignal<Vec<Widget>>, i: usize, f: impl FnOnce(&mut Vec<Widget>, usize)) {
-    panel.update(|p| f(p, i));
-    send(&ClientMsg::PanelSet { widgets: panel.get_untracked() });
+/// Change the Show panel, here and on the server (which checks and saves it).
+fn edit_panel(panel: RwSignal<Panel>, f: impl FnOnce(&mut Panel)) {
+    panel.update(f);
+    send(&ClientMsg::PanelSet { panel: panel.get_untracked() });
+}
+
+/// CSS grid placement of an area.
+fn area_style(a: Area) -> String {
+    format!("grid-column: {} / span {}; grid-row: {} / span {}", a.x + 1, a.w, a.y + 1, a.h)
+}
+
+/// Size of a (square) grid cell and the gap between cells, in px; the drag maths needs them, the grid gets them from
+/// here.
+const CELL_PX: f64 = 110.0;
+const GAP_PX: f64 = 12.0;
+
+/// A widget that can't play: its function (or one of a solo group's) is gone or was never picked.
+fn missing_function(widget: &Widget, functions: &[Function]) -> bool {
+    let gone = |name: &str| !functions.iter().any(|f| f.name() == name);
+    match widget {
+        Widget::Button { function, .. } | Widget::Fader { function, .. } => gone(function),
+        Widget::Solo { buttons, .. } => buttons.iter().any(|b| gone(&b.function)),
+    }
 }
 
 /// What a widget shows: its label, or the function's name when it has none.
@@ -1590,14 +1609,134 @@ const DEFAULT_COLOR: &str = "#f5a623";
 /// A change to one widget, applied by the panel editor.
 type WidgetChange = Box<dyn FnOnce(&mut Widget)>;
 
-/// Show mode: a panel of buttons, faders and solo groups to play functions live.
-/// While `editing` ("Edit show" in the header) every widget turns into its settings and a row to add widgets
-/// appears; edits are saved right away.
+/// A widget being dragged: which one, where it would land, and whether it can.
+#[derive(Clone, Copy, PartialEq)]
+struct Drag {
+    widget: usize,
+    target: Area,
+    fits: bool,
+}
+
+/// While `editing` ("Edit show" in the header) the cells show, every widget can be dragged to another place and has
+/// ✎ for its settings (in a dialog) and ✕, and a bar to add widgets and size the grid appears; edits are saved right
+/// away.
+/// drag it to another place, and a bar to add widgets and set the columns appears; edits are saved right away.
 #[component]
 fn Show(store: Store, editing: RwSignal<bool>) -> impl IntoView {
     let Store { functions, levels, panel, .. } = store;
     let first = move || functions.with_untracked(|f| f.first().map(|f| f.name().to_owned()).unwrap_or_default());
-    let add = move |w: Widget| edit_widget(panel, 0, |p, _| p.push(w));
+    let at = Cell { x: 0, y: 0 }; // placed by `Panel::add`
+    // the widget whose settings are open (its ✎), in a dialog over the grid
+    let selected = RwSignal::new(None::<usize>);
+    Effect::new(move |_| {
+        if !editing.get() {
+            selected.set(None);
+        }
+    });
+    // a new widget goes to the first free place and its settings open, to set it up right away; a full grid says so
+    let add = move |w: Widget| {
+        let mut trial = panel.get_untracked();
+        if !trial.add(w) {
+            return alert("No free place for it: add rows or columns, or make widgets smaller.");
+        }
+        edit_panel(panel, |p| *p = trial);
+        selected.set(panel.with_untracked(|p| p.widgets.len().checked_sub(1)));
+    };
+    let columns = Memo::new(move |_| panel.with(|p| p.columns));
+    let rows = Memo::new(move |_| panel.with(|p| p.rows));
+    // one column or row more or fewer; a smaller grid its widgets don't all fit into is refused, with a word why
+    let resize_grid = move |dc: i32, dr: i32| {
+        let mut trial = panel.get_untracked();
+        let (c, r) = (i32::from(trial.columns) + dc, i32::from(trial.rows) + dr);
+        if !trial.resize_grid(c.max(1) as u16, r.max(1) as u16) {
+            return alert("The widgets don't fit into a smaller grid: move, shrink or remove some first.");
+        }
+        edit_panel(panel, |p| *p = trial);
+    };
+    let grid_stepper = move |name: &'static str, value: Memo<u16>, dc: i32, dr: i32| {
+        view! {
+            <span class="stepper">
+                {name}
+                <button
+                    class="btn"
+                    aria-label=format!("{name}: one less")
+                    disabled=move || value.get() <= 1
+                    on:click=move |_| resize_grid(-dc, -dr)
+                >
+                    "−"
+                </button>
+                <span class="count">{value}</span>
+                <button
+                    class="btn"
+                    aria-label=format!("{name}: one more")
+                    // braces: a bare `>` would end the tag inside view!
+                    disabled={move || value.get() >= Panel::MAX}
+                    on:click=move |_| resize_grid(dc, dr)
+                >
+                    "+"
+                </button>
+            </span>
+        }
+    };
+    let grid = NodeRef::<leptos::html::Div>::new();
+    let drag = RwSignal::new(None::<Drag>);
+    let remove = move |i: usize| {
+        edit_panel(panel, |p| {
+            p.widgets.remove(i);
+        });
+        selected.update(|s| {
+            *s = match *s {
+                Some(j) if j == i => None,
+                Some(j) if j > i => Some(j - 1),
+                s => s,
+            }
+        });
+    };
+
+    // the cell under the pointer: cells are CELL_PX square, GAP_PX between them; the grid may be scrolled sideways
+    let cell_at = move |ev: &PointerEvent| {
+        let el = grid.get_untracked()?;
+        let rect = el.get_bounding_client_rect();
+        let cols = f64::from(panel.with_untracked(|p| p.columns));
+        let col = (f64::from(ev.client_x()) - rect.left() + f64::from(el.scroll_left())) / (CELL_PX + GAP_PX);
+        let row = (f64::from(ev.client_y()) - rect.top()) / (CELL_PX + GAP_PX);
+        Some((col.floor().clamp(0.0, cols - 1.0) as u16, row.floor().max(0.0) as u16))
+    };
+    // pressing a widget starts dragging it
+    let drag_start = move |i: usize, ev: PointerEvent| {
+        ev.prevent_default();
+        // keep getting the moves when the pointer leaves the widget
+        if let Some(el) = ev.current_target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) {
+            let _ = el.set_pointer_capture(ev.pointer_id());
+        }
+        let target = panel.with_untracked(|p| p.widgets[i].area());
+        drag.set(Some(Drag { widget: i, target, fits: true }));
+    };
+    let drag_move = move |ev: PointerEvent| {
+        let (Some(d), Some((x, y))) = (drag.get_untracked(), cell_at(&ev)) else { return };
+        // pulled in at the right and the bottom, as `move_to` does
+        let (target, fits) = panel.with_untracked(|p| {
+            let mut trial = p.clone();
+            let fits = trial.move_to(d.widget, x, y);
+            let w = p.widgets[d.widget].area();
+            (Area { x: x.min(p.columns.saturating_sub(w.w)), y: y.min(p.rows.saturating_sub(w.h)), ..w }, fits)
+        });
+        if (target, fits) != (d.target, d.fits) {
+            drag.set(Some(Drag { target, fits, ..d }));
+        }
+    };
+    let drag_end = move |_: PointerEvent| {
+        // a press without moving is no move: nothing to save
+        if let Some(d) = drag.get_untracked()
+            && d.fits
+            && panel.with_untracked(|p| p.widgets.get(d.widget).map(Widget::area)) != Some(d.target)
+        {
+            edit_panel(panel, |p| {
+                p.move_to(d.widget, d.target.x, d.target.y);
+            });
+        }
+        drag.set(None);
+    };
 
     view! {
         <main class="show">
@@ -1610,6 +1749,7 @@ fn Show(store: Store, editing: RwSignal<bool>) -> impl IntoView {
                                 <button
                                     class="btn"
                                     on:click=move |_| add(Widget::Button {
+                                        at,
                                         label: String::new(),
                                         function: first(),
                                         flash: false,
@@ -1620,24 +1760,27 @@ fn Show(store: Store, editing: RwSignal<bool>) -> impl IntoView {
                                 </button>
                                 <button
                                     class="btn"
-                                    on:click=move |_| add(Widget::Fader { label: String::new(), function: first() })
+                                    on:click=move |_| add(Widget::Fader { at, label: String::new(), function: first() })
                                 >
                                     "+ Fader"
                                 </button>
                                 <button
                                     class="btn"
-                                    on:click=move |_| add(Widget::Solo { label: String::new(), buttons: Vec::new() })
+                                    on:click=move |_| add(Widget::Solo { at, label: String::new(), buttons: Vec::new() })
                                 >
                                     "+ Solo group"
                                 </button>
+                                {grid_stepper("Columns", columns, 1, 0)}
+                                {grid_stepper("Rows", rows, 0, 1)}
                                 <span class="spacer"></span>
                                 <button
                                     class="btn delete"
                                     title="Remove every widget from the show"
-                                    disabled=move || panel.with(Vec::is_empty)
+                                    disabled=move || panel.with(|p| p.widgets.is_empty())
                                     on:click=move |_| {
                                         if confirm("Remove the whole show?") {
-                                            edit_widget(panel, 0, |p, _| p.clear());
+                                            edit_panel(panel, |p| p.widgets.clear());
+                                            selected.set(None);
                                         }
                                     }
                                 >
@@ -1647,26 +1790,130 @@ fn Show(store: Store, editing: RwSignal<bool>) -> impl IntoView {
                         }
                     })
             }}
-            <div class="panel">
+
+            <div
+                class="panel"
+                class:editing=move || editing.get()
+                node_ref=grid
+                style=move || {
+                    format!(
+                        "grid-template-columns: repeat({}, {CELL_PX}px); grid-template-rows: repeat({}, {CELL_PX}px); gap: {GAP_PX}px",
+                        columns.get(),
+                        rows.get()
+                    )
+                }
+            >
+                // editing: the cells, to see where things can go
+                {move || {
+                    editing
+                        .get()
+                        .then(|| {
+                            let (cols, rows) = panel.with(|p| (p.columns, p.rows));
+                            (0..rows)
+                                .flat_map(|y| (0..cols).map(move |x| Area { x, y, w: 1, h: 1 }))
+                                .map(|a| view! { <div class="cell" style=area_style(a)></div> })
+                                .collect_view()
+                        })
+                }}
                 {move || {
                     let editing = editing.get();
                     panel
                         .get()
+                        .widgets
                         .into_iter()
                         .enumerate()
                         .map(|(i, widget)| {
+                            let style = area_style(widget.area());
                             if editing {
-                                view! { <WidgetEditor i=i widget=widget panel=panel functions=functions /> }.into_any()
+                                let (kind, name) = match &widget {
+                                    Widget::Button { label, function, .. } => ("Button", shown(label, function)),
+                                    Widget::Fader { label, function, .. } => ("Fader", shown(label, function)),
+                                    Widget::Solo { label, buttons, .. } => ("Solo group", if label.is_empty() { format!("{} buttons", buttons.len()) } else { label.clone() }),
+                                };
+                                let label = format!("{kind} {name}: settings");
+                                let missing = {
+                                    let widget = widget.clone();
+                                    move || functions.with(|f| missing_function(&widget, f))
+                                };
+                                view! {
+                                    <div class="slot" style=style class:dragged=move || drag.with(|d| d.is_some_and(|d| d.widget == i))>
+                                        // how it looks when playing, but nothing on it reacts while editing
+                                        <div class="widget-preview" inert=true>
+                                            <WidgetView widget=widget levels=levels functions=functions />
+                                        </div>
+                                        // on top: drag it anywhere on it; ✎ opens its settings, ✕ removes it; ⚠ if it can't play
+                                        <div
+                                            class="widget-overlay"
+                                            class:selected=move || selected.get() == Some(i)
+                                            on:pointerdown=move |ev| drag_start(i, ev)
+                                            on:pointermove=drag_move
+                                            on:pointerup=drag_end
+                                            on:pointercancel=move |_| drag.set(None)
+                                        >
+                                            {move || {
+                                                missing()
+                                                    .then(|| view! { <span class="warn" title="Its function is missing: it won't play">"⚠"</span> })
+                                            }}
+                                            // a press on these is not the start of a drag
+                                            <div class="widget-actions" on:pointerdown=|ev| ev.stop_propagation()>
+                                                <button title="Settings" aria-label=label on:click=move |_| selected.set(Some(i))>
+                                                    "✎"
+                                                </button>
+                                                <button class="remove" title="Remove" aria-label="Remove" on:click=move |_| remove(i)>
+                                                    "✕"
+                                                </button>
+                                            </div>
+                                        </div>
+                                    </div>
+                                }
+                                    .into_any()
                             } else {
-                                view! { <WidgetView widget=widget levels=levels functions=functions /> }.into_any()
+                                view! {
+                                    <div class="slot" style=style>
+                                        <WidgetView widget=widget levels=levels functions=functions />
+                                    </div>
+                                }
+                                    .into_any()
                             }
                         })
                         .collect_view()
                 }}
+                // where a dragged widget would land: green if it can, red if not
+                {move || {
+                    drag.get().map(|d| {
+                        // a faint copy of the widget, to see what lands where
+                        let widget = panel.with_untracked(|p| p.widgets.get(d.widget).cloned());
+                        view! {
+                            <div class="drop" class:refused=!d.fits style=area_style(d.target)>
+                                {widget.map(|w| view! { <div class="widget-preview" inert=true><WidgetView widget=w levels=levels functions=functions /></div> })}
+                            </div>
+                        }
+                    })
+                }}
             </div>
+            // the settings of the widget whose ✎ was tapped, over everything; Close or a tap outside closes them
+            {move || {
+                selected
+                    .get()
+                    .and_then(|i| panel.with(|p| p.widgets.get(i).cloned().map(|w| (i, w))))
+                    .map(|(i, widget)| {
+                        view! {
+                            <div class="dialog-backdrop" on:click=move |_| selected.set(None)>
+                                <div class="dialog" role="dialog" aria-modal="true" on:click=|ev| ev.stop_propagation()>
+                                    <WidgetEditor i=i widget=widget panel=panel functions=functions />
+                                    <div class="dialog-actions">
+                                        <button class="btn primary" on:click=move |_| selected.set(None)>
+                                            "Close"
+                                        </button>
+                                    </div>
+                                </div>
+                            </div>
+                        }
+                    })
+            }}
             {move || {
                 panel
-                    .with(Vec::is_empty)
+                    .with(|p| p.widgets.is_empty())
                     .then(|| view! { <p class="hint">"The show is empty: \"Edit show\" adds buttons and faders."</p> })
             }}
         </main>
@@ -1677,11 +1924,11 @@ fn Show(store: Store, editing: RwSignal<bool>) -> impl IntoView {
 #[component]
 fn WidgetView(widget: Widget, levels: RwSignal<Levels>, functions: RwSignal<Vec<Function>>) -> impl IntoView {
     match widget {
-        Widget::Button { label, function, flash, color } => {
+        Widget::Button { label, function, flash, color, .. } => {
             view! { <PlayButton label=label function=function flash=flash color=color levels=levels functions=functions /> }
                 .into_any()
         }
-        Widget::Fader { label, function } => {
+        Widget::Fader { label, function, .. } => {
             let name = shown(&label, &function);
             let level = {
                 let function = function.clone();
@@ -1699,7 +1946,7 @@ fn WidgetView(widget: Widget, levels: RwSignal<Levels>, functions: RwSignal<Vec<
             }
                 .into_any()
         }
-        Widget::Solo { label, buttons } => {
+        Widget::Solo { label, buttons, .. } => {
             let group: Vec<String> = buttons.iter().map(|b| b.function.clone()).collect();
             view! {
                 <div class="widget solo">
@@ -1845,17 +2092,17 @@ fn FunctionSelect(functions: RwSignal<Vec<Function>>, current: String, on_change
     }
 }
 
-/// A widget's settings while editing the panel: move, remove, label, function and the type's own options.
+/// A widget's settings while editing the panel, beside the grid: label, function and the type's own options.
+/// Moving and removing are on its card in the grid.
 #[component]
-fn WidgetEditor(i: usize, widget: Widget, panel: RwSignal<Vec<Widget>>, functions: RwSignal<Vec<Function>>) -> impl IntoView {
+fn WidgetEditor(i: usize, widget: Widget, panel: RwSignal<Panel>, functions: RwSignal<Vec<Function>>) -> impl IntoView {
     let change = move |f: WidgetChange| {
-        edit_widget(panel, i, |p, i| {
-            if let Some(w) = p.get_mut(i) {
+        edit_panel(panel, |p| {
+            if let Some(w) = p.widgets.get_mut(i) {
                 f(w);
             }
         })
     };
-    let last = move || panel.with(|p| i + 1 >= p.len());
     let (kind, label) = match &widget {
         Widget::Button { label, .. } => ("Button", label.clone()),
         Widget::Fader { label, .. } => ("Fader", label.clone()),
@@ -1919,39 +2166,8 @@ fn WidgetEditor(i: usize, widget: Widget, panel: RwSignal<Vec<Widget>>, function
     };
 
     view! {
-        <div class="widget widget-edit" class:solo=kind == "Solo group" class:fader-widget=kind == "Fader">
-            <div class="widget-tools">
-                <span class="kind">{kind}</span>
-                <span class="spacer"></span>
-                <button
-                    class="link"
-                    title="Move left"
-                    aria-label="Move left"
-                    disabled=i == 0
-                    on:click=move |_| edit_widget(panel, i, |p, i| p.swap(i - 1, i))
-                >
-                    "←"
-                </button>
-                <button
-                    class="link"
-                    title="Move right"
-                    aria-label="Move right"
-                    disabled=last
-                    on:click=move |_| edit_widget(panel, i, |p, i| p.swap(i, i + 1))
-                >
-                    "→"
-                </button>
-                <button
-                    class="link danger"
-                    title="Remove"
-                    aria-label="Remove"
-                    on:click=move |_| edit_widget(panel, i, |p, i| {
-                        p.remove(i);
-                    })
-                >
-                    "✕"
-                </button>
-            </div>
+        <div class="widget-edit">
+            <h3>{kind}</h3>
             <input
                 type="text"
                 placeholder=if kind == "Solo group" { "Label" } else { "Label (function name if empty)" }

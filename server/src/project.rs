@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
-use discopult_protocol::{Channel, ChannelKind, Fixture, Function, UNIVERSE, Widget};
+use discopult_protocol::{Channel, ChannelKind, Fixture, Function, Panel, UNIVERSE, Widget};
 use serde::{Deserialize, Serialize};
 
 /// One fixture model, e.g. fixtures/marslite-led-8ch.toml.
@@ -47,9 +47,18 @@ struct Project {
     patch: Vec<PatchEntry>,
     #[serde(default)]
     function: Vec<Function>,
-    /// The Show panel, in grid order.
+    show: ShowSettings,
+    /// The Show panel's widgets, each at its place on the grid.
     #[serde(default)]
     widget: Vec<Widget>,
+}
+
+/// `[show]`: the Show panel's grid.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShowSettings {
+    columns: u16,
+    rows: u16,
 }
 
 #[derive(Debug, Deserialize)]
@@ -67,7 +76,7 @@ pub struct Loaded {
     /// Sorted by address.
     pub fixtures: Vec<Fixture>,
     pub functions: Vec<Function>,
-    pub panel: Vec<Widget>,
+    pub panel: Panel,
 }
 
 /// `*.toml` files in `dir` as (name without .toml, path), sorted by name.
@@ -114,7 +123,9 @@ pub fn load(data: &Path, name: Option<&str>) -> anyhow::Result<Loaded> {
     let functions = project.function;
     let fixtures = resolve_patch(&defs, project.patch).with_context(|| path.display().to_string())?;
     check_functions(&functions, &fixtures).with_context(|| path.display().to_string())?;
-    Ok(Loaded { name: name.clone(), path: path.clone(), fixtures, functions, panel: project.widget })
+    let panel = Panel { columns: project.show.columns, rows: project.show.rows, widgets: project.widget };
+    panel.check().map_err(|e| anyhow::anyhow!("{}: show: {e}", path.display()))?;
+    Ok(Loaded { name: name.clone(), path: path.clone(), fixtures, functions, panel })
 }
 
 /// Turn patch entries into fixtures and check they fit in the universe without overlapping.
@@ -195,9 +206,10 @@ fn check_functions(functions: &[Function], fixtures: &[Fixture]) -> anyhow::Resu
     Ok(())
 }
 
-/// Replace the `[[function]]` and `[[widget]]` entries of the project file, keeping everything else as written.
+/// Replace the `[[function]]` and `[[widget]]` entries and `[show]` of the project file, keeping everything else as
+/// written.
 /// Scene values are written in patch order, one inline table per fixture.
-pub fn save(path: &Path, functions: &[Function], panel: &[Widget], fixtures: &[Fixture]) -> anyhow::Result<()> {
+pub fn save(path: &Path, functions: &[Function], panel: &Panel, fixtures: &[Fixture]) -> anyhow::Result<()> {
     use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
 
     let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
@@ -237,16 +249,31 @@ pub fn save(path: &Path, functions: &[Function], panel: &[Widget], fixtures: &[F
     // widgets go last, as serde writes them, so reading and writing can't drift apart; appended as text because
     // tables moved over from another document keep their old positions and would land between the patch entries
     doc.remove("widget");
+    // [show] stays where it is in the file; a new one goes at the end, before the widgets
+    let show = doc.entry("show").or_insert(Item::Table(Table::new()));
+    show["columns"] = value(i64::from(panel.columns));
+    show["rows"] = value(i64::from(panel.rows));
     let mut text = doc.to_string();
-    if !panel.is_empty() {
+    if !panel.widgets.is_empty() {
         #[derive(Serialize)]
-        struct Panel<'a> {
+        struct Widgets<'a> {
             widget: &'a [Widget],
         }
         if !text.ends_with("\n\n") {
             text.push_str(if text.ends_with('\n') { "\n" } else { "\n\n" });
         }
-        text.push_str(&toml::to_string(&Panel { widget: panel })?);
+        // each widget's place on one line, `at = { x = 1, y = 0 }`, instead of a [widget.at] block
+        let mut widgets: DocumentMut = toml::to_string(&Widgets { widget: &panel.widgets })?.parse()?;
+        if let Some(list) = widgets.get_mut("widget").and_then(Item::as_array_of_tables_mut) {
+            for widget in list.iter_mut() {
+                if let Some(Item::Table(at)) = widget.remove("at") {
+                    let mut at = at.into_inline_table();
+                    at.fmt();
+                    widget.insert("at", value(at));
+                }
+            }
+        }
+        text.push_str(&widgets.to_string());
     }
 
     // temp file + rename: a power cut leaves either the old or the new file, never half of one
@@ -412,14 +439,17 @@ mod tests {
         };
         let pattern = Function::Pattern { name: "Run".into(), pattern };
         let functions = [scene, chaser, pattern];
-        let panel = [
-            Widget::Button { label: String::new(), function: "Red wash".into(), flash: true, color: "#ff0000".into() },
-            Widget::Fader { label: "Wash".into(), function: "Red wash".into() },
+        let at = |x, y| discopult_protocol::Cell { x, y };
+        let widgets = vec![
+            Widget::Button { at: at(0, 0), label: String::new(), function: "Red wash".into(), flash: true, color: "#ff0000".into() },
+            Widget::Fader { at: at(1, 0), label: "Wash".into(), function: "Red wash".into() },
             Widget::Solo {
+                at: at(2, 0),
                 label: "Looks".into(),
                 buttons: vec![discopult_protocol::SoloButton { label: "A".into(), function: "Chase".into(), color: String::new() }],
             },
         ];
+        let panel = Panel { columns: 5, rows: 4, widgets };
         save(&path, &functions, &panel, &fixtures).unwrap();
 
         let text = std::fs::read_to_string(&path).unwrap();
@@ -434,13 +464,18 @@ mod tests {
             "unexpected pattern format:\n{text}"
         );
         assert_eq!(project.function, functions);
-        assert_eq!(project.widget, panel);
+        assert_eq!((project.show.columns, project.show.rows, &project.widget), (5, 4, &panel.widgets));
+        assert!(text.contains("[show]\ncolumns = 5\nrows = 4\n"), "show size missing:\n{text}");
+        assert!(
+            text.contains("[[widget]]\ntype = \"fader\"\nlabel = \"Wash\"\nfunction = \"Red wash\"\nat = { x = 1, y = 0 }\n"),
+            "unexpected widget format:\n{text}"
+        );
         assert!(text.find("[[function]]") < text.find("[[widget]]"), "widgets must come last:\n{text}");
         save(&path, &functions, &panel, &fixtures).unwrap(); // saving what was loaded changes nothing
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
 
-        save(&path, &[], &[], &fixtures).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap().trim_end(), patch_text.trim_end());
+        save(&path, &[], &Panel::new(), &fixtures).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim_end(), format!("{patch_text}\n[show]\ncolumns = 14\nrows = 7"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

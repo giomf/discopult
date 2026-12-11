@@ -130,12 +130,19 @@ fn apply(state: &AppState, from: u64, msg: ClientMsg) {
             live.blackout = on;
             broadcast(false, ServerMsg::Blackout { on });
         }
-        ClientMsg::PanelSet { widgets } => {
-            live.panel = widgets.clone();
-            broadcast(false, ServerMsg::Panel { widgets });
-            drop(live);
-            save(state);
-        }
+        ClientMsg::PanelSet { panel } => match panel.check() {
+            Ok(()) => {
+                live.panel = panel.clone();
+                broadcast(false, ServerMsg::Panel { panel });
+                drop(live);
+                save(state);
+            }
+            // the sender gets the stored panel back, so its screen shows what is really there
+            Err(e) => {
+                log::warn!("client {from}: show not taken: {e}");
+                broadcast(true, ServerMsg::Panel { panel: live.panel.clone() });
+            }
+        },
         ClientMsg::FunctionDelete { name } => {
             if live.delete(&name) {
                 broadcast(true, live.functions_msg());
@@ -152,7 +159,7 @@ fn apply(state: &AppState, from: u64, msg: ClientMsg) {
         ClientMsg::FunctionRename { from: old, to } => match live.rename(&old, &to) {
             Ok(()) => {
                 broadcast(true, live.functions_msg());
-                broadcast(true, ServerMsg::Panel { widgets: live.panel.clone() });
+                broadcast(true, ServerMsg::Panel { panel: live.panel.clone() });
                 drop(live);
                 save(state);
             }

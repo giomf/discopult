@@ -38,49 +38,206 @@ pub enum ClientMsg {
     /// Output dark while on; nothing else changes, so off brings the same look back.
     Blackout { on: bool },
     /// Replace the Show panel (sent whole on every edit; it is small).
-    PanelSet { widgets: Vec<Widget> },
+    PanelSet { panel: Panel },
 }
 
-/// One control on the Show panel, in grid order. Widgets refer to functions by name; one whose function is
-/// gone stays and does nothing.
+/// One control on the Show panel, at its place on the grid; its size comes with its type. Widgets refer to functions
+/// by name; one whose function is gone stays and does nothing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Widget {
     /// Plays a function at full: tap on/off, or with `flash` only while held.
     Button {
+        at: Cell,
         /// Shown instead of the function name when not empty.
-        #[serde(default)]
         label: String,
         function: String,
-        #[serde(default)]
         flash: bool,
         /// CSS colour, e.g. "#3b82f6".
-        #[serde(default)]
         color: String,
     },
     /// A function's level.
-    Fader {
-        #[serde(default)]
-        label: String,
-        function: String,
-    },
+    Fader { at: Cell, label: String, function: String },
     /// Buttons of which only one plays: pressing one turns the others off.
-    Solo {
-        #[serde(default)]
-        label: String,
-        #[serde(default)]
-        buttons: Vec<SoloButton>,
-    },
+    Solo { at: Cell, label: String, buttons: Vec<SoloButton> },
+}
+
+impl Widget {
+    /// Where it sits and how much it covers.
+    pub fn area(&self) -> Area {
+        let (w, h) = self.size();
+        let at = self.at();
+        Area { x: at.x, y: at.y, w, h }
+    }
+
+    pub fn at(&self) -> Cell {
+        match self {
+            Widget::Button { at, .. } | Widget::Fader { at, .. } | Widget::Solo { at, .. } => *at,
+        }
+    }
+
+    pub fn at_mut(&mut self) -> &mut Cell {
+        match self {
+            Widget::Button { at, .. } | Widget::Fader { at, .. } | Widget::Solo { at, .. } => at,
+        }
+    }
+
+    /// Width and height in cells, fixed per type: a button one cell, a fader two high, a solo group three wide.
+    pub fn size(&self) -> (u16, u16) {
+        match self {
+            Widget::Button { .. } => (1, 1),
+            Widget::Fader { .. } => (1, 2),
+            Widget::Solo { .. } => (3, 1),
+        }
+    }
+}
+
+/// A widget's place on the Show grid: its top left cell, column `x` and row `y` (0-based).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cell {
+    pub x: u16,
+    pub y: u16,
+}
+
+/// Cells covered on the grid: from column `x` and row `y`, `w` columns wide, `h` rows high.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Area {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
+}
+
+impl Area {
+    pub fn overlaps(&self, other: &Area) -> bool {
+        self.x < other.x + other.w && other.x < self.x + self.w && self.y < other.y + other.h && other.y < self.y + self.h
+    }
+}
+
+/// The Show page: a grid of `columns` equal columns and `rows` rows, the same in edit and play mode; empty cells
+/// stay empty. Widgets never overlap and never stick out.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Panel {
+    pub columns: u16,
+    pub rows: u16,
+    pub widgets: Vec<Widget>,
+}
+
+impl Panel {
+    /// Size of a new show.
+    pub const COLUMNS: u16 = 14;
+    pub const ROWS: u16 = 7;
+    /// Most columns or rows a show can have.
+    pub const MAX: u16 = 24;
+
+    pub fn new() -> Self {
+        Panel { columns: Self::COLUMNS, rows: Self::ROWS, widgets: Vec::new() }
+    }
+
+    /// `area` is at least one cell, inside the grid and overlaps none of the widgets except widget `except`.
+    pub fn fits(&self, area: Area, except: Option<usize>) -> bool {
+        area.w >= 1
+            && area.h >= 1
+            && area.x + area.w <= self.columns
+            && area.y + area.h <= self.rows
+            && !self.widgets.iter().enumerate().any(|(j, w)| Some(j) != except && w.area().overlaps(&area))
+    }
+
+    /// The first free place for a `w`×`h` widget, row by row from the top left; None if there is none.
+    pub fn free_spot(&self, w: u16, h: u16) -> Option<Cell> {
+        (0..=self.rows.saturating_sub(h))
+            .flat_map(|y| (0..=self.columns.saturating_sub(w)).map(move |x| Area { x, y, w, h }))
+            .find(|a| self.fits(*a, None))
+            .map(|a| Cell { x: a.x, y: a.y })
+    }
+
+    /// Add `widget` at the first free place for its size; false, and nothing changes, if there is none.
+    pub fn add(&mut self, mut widget: Widget) -> bool {
+        let (w, h) = widget.size();
+        let Some(at) = self.free_spot(w, h) else { return false };
+        *widget.at_mut() = at;
+        self.widgets.push(widget);
+        true
+    }
+
+    /// Move widget `i` to column `x`, row `y`, pulled in from the right and the bottom so it stays inside. Onto
+    /// exactly one other widget that fits where `i` was, the two swap places. False, and nothing changes, if it
+    /// can't go there.
+    pub fn move_to(&mut self, i: usize, x: u16, y: u16) -> bool {
+        let Some(old) = self.widgets.get(i).map(Widget::area) else { return false };
+        let target =
+            Area { x: x.min(self.columns.saturating_sub(old.w)), y: y.min(self.rows.saturating_sub(old.h)), ..old };
+        let to = Cell { x: target.x, y: target.y };
+        if self.fits(target, Some(i)) {
+            *self.widgets[i].at_mut() = to;
+            return true;
+        }
+        let hit: Vec<usize> =
+            (0..self.widgets.len()).filter(|&j| j != i && self.widgets[j].area().overlaps(&target)).collect();
+        let [j] = hit[..] else { return false };
+        let mut trial = self.clone();
+        *trial.widgets[i].at_mut() = to;
+        *trial.widgets[j].at_mut() = Cell { x: old.x, y: old.y };
+        if trial.check().is_err() {
+            return false;
+        }
+        *self = trial;
+        true
+    }
+
+    /// Change the grid's size (each 1 to `MAX`); widgets that no longer fit move to the next free places. False,
+    /// and nothing changes, if they can't all be placed.
+    pub fn resize_grid(&mut self, columns: u16, rows: u16) -> bool {
+        let mut trial = Panel { columns: columns.clamp(1, Self::MAX), rows: rows.clamp(1, Self::MAX), widgets: Vec::new() };
+        let (stay, moving): (Vec<Widget>, Vec<Widget>) = self
+            .widgets
+            .iter()
+            .cloned()
+            .partition(|w| w.area().x + w.area().w <= trial.columns && w.area().y + w.area().h <= trial.rows);
+        trial.widgets = stay;
+        for mut widget in moving {
+            let (w, h) = widget.size();
+            let Some(at) = trial.free_spot(w, h) else { return false };
+            *widget.at_mut() = at;
+            trial.widgets.push(widget);
+        }
+        *self = trial;
+        true
+    }
+
+    /// What the server accepts: 1 to `MAX` columns and rows, every widget at least one cell, inside the grid and
+    /// overlapping no other.
+    pub fn check(&self) -> Result<(), String> {
+        if !(1..=Self::MAX).contains(&self.columns) || !(1..=Self::MAX).contains(&self.rows) {
+            return Err(format!("columns and rows must be 1 to {}", Self::MAX));
+        }
+        for (i, w) in self.widgets.iter().enumerate() {
+            let a = w.area();
+            if a.w == 0 || a.h == 0 || a.x + a.w > self.columns || a.y + a.h > self.rows {
+                return Err(format!("widget {} at {a:?} doesn't fit {}×{}", i + 1, self.columns, self.rows));
+            }
+            if let Some(j) = self.widgets[..i].iter().position(|o| o.area().overlaps(&a)) {
+                return Err(format!("widgets {} and {} overlap", j + 1, i + 1));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Default for Panel {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// A button in a solo group; always toggles.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SoloButton {
-    #[serde(default)]
     pub label: String,
     pub function: String,
-    #[serde(default)]
     pub color: String,
 }
 
@@ -264,7 +421,7 @@ pub enum ServerMsg {
         levels: Levels,
         master: u8,
         blackout: bool,
-        panel: Vec<Widget>,
+        panel: Panel,
     },
     /// One fader changed.
     Ch { ch: u16, v: u8 },
@@ -278,7 +435,7 @@ pub enum ServerMsg {
     Master { level: u8 },
     Blackout { on: bool },
     /// The Show panel changed.
-    Panel { widgets: Vec<Widget> },
+    Panel { panel: Panel },
 }
 
 #[cfg(test)]
@@ -293,5 +450,100 @@ mod tests {
         let scene = Function::Scene { name: "s".into(), values: SceneValues::new() };
         assert_eq!(serde_json::to_string(&scene).unwrap(), r#"{"type":"scene","name":"s","values":{}}"#);
         assert_eq!(scene.name(), "s");
+    }
+
+    fn button() -> Widget {
+        let at = Cell { x: 0, y: 0 };
+        Widget::Button { at, label: String::new(), function: "f".into(), flash: false, color: String::new() }
+    }
+
+    fn fader() -> Widget {
+        Widget::Fader { at: Cell { x: 0, y: 0 }, label: String::new(), function: "f".into() }
+    }
+
+    fn at(x: u16, y: u16, w: u16, h: u16) -> Area {
+        Area { x, y, w, h }
+    }
+
+    #[test]
+    fn new_widgets_take_the_first_free_place_until_the_grid_is_full() {
+        let mut p = Panel { columns: 3, rows: 2, widgets: Vec::new() };
+        assert!(p.add(button()));
+        assert!(p.add(fader())); // 1×2
+        assert!(p.add(button()));
+        assert!(p.add(button())); // row 0 is full: next row, beside the fader
+        let areas: Vec<Area> = p.widgets.iter().map(Widget::area).collect();
+        assert_eq!(areas, [at(0, 0, 1, 1), at(1, 0, 1, 2), at(2, 0, 1, 1), at(0, 1, 1, 1)]);
+        assert!(p.add(button())); // the last free cell
+        assert!(!p.add(button())); // full: refused, nothing changes
+        assert_eq!(p.widgets.len(), 5);
+        p.check().unwrap();
+
+        // bigger than the grid: no place
+        assert_eq!(Panel { columns: 2, rows: 1, widgets: Vec::new() }.free_spot(3, 1), None);
+    }
+
+    #[test]
+    fn moving_goes_to_free_places_swaps_with_one_and_refuses_the_rest() {
+        let mut p = Panel { columns: 4, rows: 3, widgets: Vec::new() };
+        p.add(button()); // 0: (0,0)
+        p.add(fader()); // 1: (1,0) 1×2
+        p.add(button()); // 2: (2,0)
+
+        assert!(p.move_to(0, 3, 2)); // free cell
+        assert_eq!(p.widgets[0].area(), at(3, 2, 1, 1));
+        assert!(p.move_to(1, 9, 0)); // past the right edge: pulled in to the last column
+        assert_eq!(p.widgets[1].area(), at(3, 0, 1, 2));
+        assert!(p.move_to(2, 0, 9)); // past the bottom: pulled up to the last row
+        assert_eq!(p.widgets[2].area(), at(0, 2, 1, 1));
+        assert!(p.move_to(2, 2, 0));
+
+        // onto one widget that fits where the mover was: they swap
+        assert!(p.move_to(2, 3, 2));
+        assert_eq!((p.widgets[2].area(), p.widgets[0].area()), (at(3, 2, 1, 1), at(2, 0, 1, 1)));
+        // the fader onto a button: the button fits where the fader was, the fader fits where the button was
+        assert!(p.move_to(1, 2, 0));
+        assert_eq!(p.widgets[1].area(), at(2, 0, 1, 2));
+        assert_eq!(p.widgets[0].area(), at(3, 0, 1, 1));
+        p.check().unwrap();
+
+        // onto two widgets at once: refused, nothing changes
+        assert!(p.move_to(2, 3, 1)); // 2 under 0: (3,0) and (3,1) are taken now
+        let before = p.clone();
+        assert!(!p.move_to(1, 3, 0)); // the fader onto both
+        assert_eq!(p, before);
+        p.check().unwrap();
+    }
+
+    #[test]
+    fn a_smaller_grid_moves_what_no_longer_fits_or_is_refused() {
+        let mut p = Panel { columns: 4, rows: 2, widgets: Vec::new() };
+        for _ in 0..4 {
+            p.add(button()); // row 0
+        }
+        assert!(p.resize_grid(2, 2)); // (2,0) and (3,0) move to row 1
+        p.check().unwrap();
+        assert_eq!(p.widgets.len(), 4);
+        assert!(p.widgets.iter().all(|w| w.area().x + w.area().w <= 2));
+        let before = p.clone();
+        assert!(!p.resize_grid(1, 2)); // 4 buttons in 2 cells: refused, nothing changes
+        assert_eq!(p, before);
+        assert!(p.resize_grid(0, 99)); // kept within 1 and MAX
+        assert_eq!((p.columns, p.rows), (1, Panel::MAX));
+        p.check().unwrap();
+    }
+
+    #[test]
+    fn check_refuses_overlaps_and_widgets_outside() {
+        let mut p = Panel { columns: 2, rows: 2, widgets: vec![button(), button()] };
+        assert!(p.check().is_err()); // both at (0,0)
+        *p.widgets[1].at_mut() = Cell { x: 2, y: 0 };
+        assert!(p.check().is_err()); // sticks out on the right
+        *p.widgets[1].at_mut() = Cell { x: 1, y: 2 };
+        assert!(p.check().is_err()); // and at the bottom
+        *p.widgets[1].at_mut() = Cell { x: 1, y: 0 };
+        p.check().unwrap();
+        assert!(Panel { columns: 0, rows: 1, widgets: Vec::new() }.check().is_err());
+        assert!(Panel { columns: 1, rows: 0, widgets: Vec::new() }.check().is_err());
     }
 }

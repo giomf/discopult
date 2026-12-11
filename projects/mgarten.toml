@@ -44,3 +44,7 @@ address = 57
 name = "Dimmer"
 fixture = "generic-dimmer"
 address = 510
+
+[show]
+columns = 11
+rows = 7

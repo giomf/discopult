@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 use discopult_protocol::{
-    ChannelKind, Direction, Fixture, Function, Levels, Pattern, SceneValues, ServerMsg, Step, UNIVERSE, Widget,
+    ChannelKind, Direction, Fixture, Function, Levels, Panel, Pattern, SceneValues, ServerMsg, Step, UNIVERSE, Widget,
 };
 
 pub struct Live {
@@ -32,7 +32,7 @@ pub struct Live {
     /// Output dark while on.
     pub blackout: bool,
     /// The Show panel; saved with the functions.
-    pub panel: Vec<Widget>,
+    pub panel: Panel,
 }
 
 /// DMX channels (0-based) and values of scene values in the given patch,
@@ -293,7 +293,7 @@ impl Live {
             started: HashMap::new(),
             master: 255,
             blackout: false,
-            panel: Vec::new(),
+            panel: Panel::new(),
         };
         live.relayer();
         live
@@ -536,7 +536,7 @@ impl Live {
                 steps.iter_mut().for_each(|s| follow(&mut s.scene));
             }
         }
-        for w in &mut self.panel {
+        for w in &mut self.panel.widgets {
             match w {
                 Widget::Button { function, .. } | Widget::Fader { function, .. } => follow(function),
                 Widget::Solo { buttons, .. } => buttons.iter_mut().for_each(|b| follow(&mut b.function)),
@@ -862,9 +862,11 @@ mod tests {
         live.record("blue", &["B".into()]).unwrap();
         live.clear();
         live.record_chaser("chase", vec![step("red", 0.0, 1.0, 0.0), step("blue", 0.0, 1.0, 0.0)], 1.0).unwrap();
-        live.panel = vec![
-            Widget::Button { label: String::new(), function: "red".into(), flash: false, color: String::new() },
+        let at = discopult_protocol::Cell { x: 0, y: 0 };
+        live.panel.widgets = vec![
+            Widget::Button { at, label: String::new(), function: "red".into(), flash: false, color: String::new() },
             Widget::Solo {
+                at: discopult_protocol::Cell { y: 1, ..at },
                 label: String::new(),
                 buttons: vec![discopult_protocol::SoloButton { label: String::new(), function: "red".into(), color: String::new() }],
             },
@@ -880,8 +882,8 @@ mod tests {
         let Function::Chaser { steps, .. } = &live.functions[2] else { panic!("not a chaser") };
         assert_eq!(steps[0].scene, "warm red");
         assert_eq!(steps[1].scene, "blue"); // others untouched
-        assert!(matches!(&live.panel[0], Widget::Button { function, .. } if function == "warm red"));
-        assert!(matches!(&live.panel[1], Widget::Solo { buttons, .. } if buttons[0].function == "warm red"));
+        assert!(matches!(&live.panel.widgets[0], Widget::Button { function, .. } if function == "warm red"));
+        assert!(matches!(&live.panel.widgets[1], Widget::Solo { buttons, .. } if buttons[0].function == "warm red"));
         assert_eq!(live.levels.get("warm red"), Some(&200));
         assert!(!live.levels.contains_key("red"));
         assert!(live.started.contains_key("warm red"));

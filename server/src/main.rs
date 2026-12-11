@@ -60,7 +60,7 @@ async fn main() -> anyhow::Result<()> {
         project.path.display(),
         project.fixtures.len(),
         project.functions.len(),
-        project.panel.len()
+        project.panel.widgets.len()
     );
 
     let mut live = Live::new(project.fixtures, project.functions);
