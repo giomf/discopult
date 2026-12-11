@@ -21,9 +21,8 @@ fn area_style(a: Area) -> String {
     format!("grid-column: {} / span {}; grid-row: {} / span {}", a.x + 1, a.w, a.y + 1, a.h)
 }
 
-/// Size of a (square) grid cell and the gap between cells, in px; the drag maths needs them, the grid gets them from
-/// here.
-const CELL_PX: f64 = 110.0;
+/// The gap between grid cells in px; the drag maths needs it, the grid gets it from here. The cells are square and
+/// sized by the stylesheet to fit the window.
 const GAP_PX: f64 = 12.0;
 
 /// A widget that can't play: its function (or one of a solo group's) is gone or was never picked.
@@ -133,13 +132,14 @@ pub(crate) fn Show(store: Store, editing: RwSignal<bool>) -> impl IntoView {
         });
     };
 
-    // the cell under the pointer: cells are CELL_PX square, GAP_PX between them; the grid may be scrolled sideways
+    // the cell under the pointer: the grid is `cols` square cells wide with GAP_PX between them, and may be scrolled sideways
     let cell_at = move |ev: &PointerEvent| {
         let el = grid.get_untracked()?;
         let rect = el.get_bounding_client_rect();
         let cols = f64::from(panel.with_untracked(|p| p.columns));
-        let col = (f64::from(ev.client_x()) - rect.left() + f64::from(el.scroll_left())) / (CELL_PX + GAP_PX);
-        let row = (f64::from(ev.client_y()) - rect.top()) / (CELL_PX + GAP_PX);
+        let cell = (f64::from(el.scroll_width()) - (cols - 1.0) * GAP_PX) / cols;
+        let col = (f64::from(ev.client_x()) - rect.left() + f64::from(el.scroll_left())) / (cell + GAP_PX);
+        let row = (f64::from(ev.client_y()) - rect.top()) / (cell + GAP_PX);
         Some((col.floor().clamp(0.0, cols - 1.0) as u16, row.floor().max(0.0) as u16))
     };
     // pressing a widget starts dragging it
@@ -240,7 +240,7 @@ pub(crate) fn Show(store: Store, editing: RwSignal<bool>) -> impl IntoView {
                 node_ref=grid
                 style=move || {
                     format!(
-                        "grid-template-columns: repeat({}, {CELL_PX}px); grid-template-rows: repeat({}, {CELL_PX}px); gap: {GAP_PX}px",
+                        "--cols: {}; --rows: {}; --gap: {GAP_PX}px",
                         columns.get(),
                         rows.get()
                     )

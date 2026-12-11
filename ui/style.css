@@ -10,8 +10,10 @@
   --out: #4aa3ff;
 }
 * { box-sizing: border-box; }
-body { margin: 0; background: var(--bg); color: var(--fg); font: 14px system-ui, sans-serif; }
-header { display: flex; align-items: center; gap: 1rem; padding: 0.5rem 16px; border-bottom: 1px solid var(--border); }
+/* a column as high as the window, so the page below the header (however many rows that takes) fills the rest */
+body { margin: 0; display: flex; flex-direction: column; min-height: 100vh; min-height: 100dvh; background: var(--bg); color: var(--fg); font: 14px system-ui, sans-serif; }
+/* wraps on narrow windows: the output controls then get a row of their own, still on the right */
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 1rem; padding: 0.5rem 16px; border-bottom: 1px solid var(--border); }
 .spacer { flex: 1; }
 h1 { margin: 0; font-size: 1.2rem; }
 /* connection: a dot by the name; offline also gets the banner above the header */
@@ -20,7 +22,7 @@ h1 { margin: 0; font-size: 1.2rem; }
 .offline { display: flex; align-items: center; justify-content: center; gap: 12px; padding: 6px 16px; background: var(--bad); color: #fff; font-weight: 600; }
 /* header: mode, then the mode's own tools; the output controls on the right are the same in every mode */
 .mode-tools { display: flex; align-items: center; gap: 8px; padding-left: 1rem; border-left: 1px solid var(--border); }
-.output-controls { display: flex; align-items: center; gap: 12px; }
+.output-controls { display: flex; align-items: center; gap: 12px; margin-left: auto; }
 .desk {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(57px, 1fr)); /* 44px fader + padding + divider */
@@ -113,9 +115,9 @@ nav button.active { color: var(--fg); border-color: var(--accent); }
 .link { background: none; border: none; padding: 0; color: var(--accent); font: inherit; cursor: pointer; }
 
 /* Program mode: fixtures, DMX or functions view with the function bar under them */
-.program { display: flex; align-items: flex-start; }
-/* at least the window high (minus the header), so the function bar sits at the bottom even with few fixtures */
-.programmer { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: calc(100vh - 50px); }
+.program { flex: 1; display: flex; }
+/* as high as the rest of the window, so the function bar sits at the bottom even with few fixtures */
+.programmer { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .programmer > main { flex: 1; }
 .icon { background: none; border: none; color: var(--muted); font: inherit; cursor: pointer; padding: 2px 4px; }
 .icon:hover { color: var(--bad); }
@@ -219,10 +221,17 @@ nav.ed-content { flex-direction: row; flex-wrap: wrap; }
 
 /* Show mode: a grid of equal columns (count and row height set inline), every widget at its place; empty cells
    stay empty */
-.show { display: flex; flex-direction: column; gap: 12px; padding: 12px 16px; }
+.show { container-type: inline-size; display: flex; flex-direction: column; gap: 12px; padding: 12px 16px; }
 .show-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .stepper { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 0.85rem; }
-.panel { display: grid; position: relative; justify-content: start; max-width: 100%; overflow-x: auto; }
+/* square cells of 110px, smaller when the grid would not fit the window (--cols, --rows and --gap come inline); below
+   48px it scrolls sideways instead */
+.panel {
+  --cell: clamp(48px, calc((100cqw - (var(--cols) - 1) * var(--gap)) / var(--cols)), 110px);
+  display: grid; grid-template-columns: repeat(var(--cols), var(--cell)); grid-template-rows: repeat(var(--rows), var(--cell)); gap: var(--gap);
+  /* fit-content: exactly as wide as its cells, which is what the drag maths measures */
+  position: relative; width: fit-content; max-width: 100%; overflow-x: auto;
+}
 .slot { position: relative; z-index: 1; display: flex; min-width: 0; min-height: 0; }
 .slot > * { flex: 1; min-width: 0; min-height: 0; }
 .widget { border-radius: 8px; min-width: 0; }
@@ -291,7 +300,8 @@ nav.ed-content { flex-direction: row; flex-wrap: wrap; }
 .widget-edit > .link { align-self: flex-start; }
 .solo-edit-row { display: grid; grid-template-columns: 1fr 1fr 40px auto; align-items: center; gap: 8px; }
 /* header: grand master and blackout */
-.master { display: flex; align-items: center; gap: 8px; width: 240px; color: var(--muted); font-size: 0.85rem; }
+/* narrower on narrow windows, so the header stays one row down to tablet landscape */
+.master { display: flex; align-items: center; gap: 8px; flex: none; width: clamp(160px, 18vw, 240px); color: var(--muted); font-size: 0.85rem; }
 .master .fader { flex: 1; min-width: 0; }
 .master .kill { display: none; } /* a red ✕ next to Blackout reads as an alarm; 0 is one drag away */
 .btn.blackout.active { background: var(--bad); border-color: var(--bad); color: #fff; }
@@ -337,3 +347,28 @@ nav.ed-content { flex-direction: row; flex-wrap: wrap; }
 /* the function whose values are on the faders for editing */
 .function-strip.editing .function-name { color: var(--accent); }
 .link:disabled { color: var(--muted); cursor: default; }
+
+/* tablets and laptops (phones are not a target): what changes with the window */
+/* low screens (tablet landscape): shorter playback faders, so the fixtures keep most of the height */
+@media (max-height: 820px) {
+  .function-strip .track { height: 96px; }
+}
+/* Show cells shrunk to fit a narrow grid: everything stays inside its tile. Less padding, smaller text, a fader
+   without its kill button (0 is one drag away), solo buttons as small as they must be */
+@container (max-width: 1250px) {
+  .fader-widget { padding: 8px 4px; gap: 4px; overflow: hidden; }
+  .fader-widget .fader { padding: 0; }
+  .fader-widget .track { min-height: 0; }
+  .fader-widget .kill { display: none; }
+  .solo { padding: 4px; gap: 4px; overflow: hidden; }
+  .solo-buttons { grid-template-columns: repeat(auto-fit, minmax(48px, 1fr)); grid-auto-rows: minmax(0, 1fr); gap: 4px; }
+  .widget-label { font-size: 0.85rem; }
+  .widget-actions button { width: 24px; height: 24px; }
+  .play { padding: 4px; font-size: 0.9rem; }
+}
+/* fingers: bigger targets; with a mouse the desk stays dense */
+@media (pointer: coarse) {
+  .btn, nav button { min-height: 40px; }
+  .icon { min-width: 36px; min-height: 36px; }
+  .widget-actions button { width: 40px; height: 40px; }
+}
