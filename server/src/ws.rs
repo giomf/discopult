@@ -71,6 +71,10 @@ fn apply(state: &AppState, from: u64, msg: ClientMsg) {
     let broadcast = |to_sender: bool, msg| {
         let _ = state.tx.send((if to_sender { None } else { Some(from) }, msg));
     };
+    // a refused change is only logged
+    let done = |result: Result<(), String>| result.inspect_err(|e| log::warn!("client {from}: {e}")).is_ok();
+    // what the message changed in the project file: both are saved, the function list also goes to every desk
+    let (mut functions, mut panel) = (false, false);
     let mut live = state.live();
     match msg {
         ClientMsg::Set { ch, v } => {
@@ -103,30 +107,9 @@ fn apply(state: &AppState, from: u64, msg: ClientMsg) {
                 broadcast(true, ServerMsg::Values { values: live.faders.to_vec() });
             }
         }
-        ClientMsg::SceneRecord { name, fixtures } => match live.record(&name, &fixtures) {
-            Ok(()) => {
-                broadcast(true, live.functions_msg());
-                drop(live);
-                save(state);
-            }
-            Err(e) => log::warn!("client {from}: {e}"),
-        },
-        ClientMsg::ChaserRecord { name, steps, speed } => match live.record_chaser(&name, steps, speed) {
-            Ok(()) => {
-                broadcast(true, live.functions_msg());
-                drop(live);
-                save(state);
-            }
-            Err(e) => log::warn!("client {from}: {e}"),
-        },
-        ClientMsg::PatternRecord { name, pattern } => match live.record_pattern(&name, pattern) {
-            Ok(()) => {
-                broadcast(true, live.functions_msg());
-                drop(live);
-                save(state);
-            }
-            Err(e) => log::warn!("client {from}: {e}"),
-        },
+        ClientMsg::SceneRecord { name, fixtures } => functions = done(live.record(&name, &fixtures)),
+        ClientMsg::ChaserRecord { name, steps, speed } => functions = done(live.record_chaser(&name, steps, speed)),
+        ClientMsg::PatternRecord { name, pattern } => functions = done(live.record_pattern(&name, pattern)),
         ClientMsg::Master { level } => {
             live.master = level;
             broadcast(false, ServerMsg::Master { level });
@@ -135,12 +118,11 @@ fn apply(state: &AppState, from: u64, msg: ClientMsg) {
             live.blackout = on;
             broadcast(false, ServerMsg::Blackout { on });
         }
-        ClientMsg::PanelSet { panel } => match panel.check() {
+        ClientMsg::PanelSet { panel: new } => match new.check() {
             Ok(()) => {
-                live.panel = panel.clone();
-                broadcast(false, ServerMsg::Panel { panel });
-                drop(live);
-                save(state);
+                live.panel = new.clone();
+                broadcast(false, ServerMsg::Panel { panel: new });
+                panel = true;
             }
             // the sender gets the stored panel back, so its screen shows what is really there
             Err(e) => {
@@ -148,28 +130,24 @@ fn apply(state: &AppState, from: u64, msg: ClientMsg) {
                 broadcast(true, ServerMsg::Panel { panel: live.panel.clone() });
             }
         },
-        ClientMsg::FunctionDelete { name } => {
-            if live.delete(&name) {
-                broadcast(true, live.functions_msg());
-                drop(live);
-                save(state);
-            }
-        }
+        ClientMsg::FunctionDelete { name } => functions = live.delete(&name),
         ClientMsg::FunctionsClear => {
             live.clear_functions();
-            broadcast(true, live.functions_msg());
-            drop(live);
-            save(state);
+            functions = true;
         }
-        ClientMsg::FunctionRename { from: old, to } => match live.rename(&old, &to) {
-            Ok(()) => {
-                broadcast(true, live.functions_msg());
-                broadcast(true, ServerMsg::Panel { panel: live.panel.clone() });
-                drop(live);
-                save(state);
+        ClientMsg::FunctionRename { from: old, to } => {
+            functions = done(live.rename(&old, &to));
+            if functions {
+                broadcast(true, ServerMsg::Panel { panel: live.panel.clone() }); // its widgets followed
             }
-            Err(e) => log::warn!("client {from}: {e}"),
-        },
+        }
+    }
+    if functions {
+        broadcast(true, live.functions_msg());
+    }
+    if functions || panel {
+        drop(live);
+        save(state);
     }
 }
 
@@ -179,7 +157,7 @@ fn save(state: &AppState) {
     let _guard = state.save_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let (functions, panel, fixtures) = {
         let live = state.live();
-        (live.functions.clone(), live.panel.clone(), live.fixtures.clone())
+        (live.functions().to_vec(), live.panel.clone(), live.fixtures.clone())
     };
     if let Err(e) = crate::project::save(&state.project_path, &functions, &panel, &fixtures) {
         // shortcut: only logged, the browser isn't told; functions stay in memory until the next save works

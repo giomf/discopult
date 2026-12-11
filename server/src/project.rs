@@ -3,6 +3,7 @@
 //! the server starts, functions are written back by the server (only the `[[function]]` part is touched).
 
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
@@ -184,8 +185,8 @@ fn check_functions(functions: &[Function], fixtures: &[Fixture]) -> anyhow::Resu
                 }
             }
             Function::Chaser { steps, speed, .. } => {
-                crate::live::check_steps(steps)
-                    .and(crate::live::check_speed(*speed))
+                discopult_protocol::check_steps(steps)
+                    .and(discopult_protocol::check_speed(*speed))
                     .map_err(|e| anyhow::anyhow!("chaser '{name}': {e}"))?;
                 let is_scene = |n: &str| functions.iter().any(|f| matches!(f, Function::Scene { name, .. } if name == n));
                 let missing: Vec<&str> = steps.iter().map(|s| s.scene.as_str()).filter(|n| !is_scene(n)).collect();
@@ -194,7 +195,7 @@ fn check_functions(functions: &[Function], fixtures: &[Fixture]) -> anyhow::Resu
                 }
             }
             Function::Pattern { pattern, .. } => {
-                crate::live::check_pattern(pattern).map_err(|e| anyhow::anyhow!("pattern '{name}': {e}"))?;
+                discopult_protocol::check_pattern(pattern).map_err(|e| anyhow::anyhow!("pattern '{name}': {e}"))?;
                 let missing: Vec<&str> =
                     pattern.fixtures.iter().map(String::as_str).filter(|n| !fixtures.iter().any(|f| f.name == *n)).collect();
                 if !missing.is_empty() {
@@ -276,9 +277,14 @@ pub fn save(path: &Path, functions: &[Function], panel: &Panel, fixtures: &[Fixt
         text.push_str(&widgets.to_string());
     }
 
-    // temp file + rename: a power cut leaves either the old or the new file, never half of one
+    // temp file, synced, then rename: a power cut leaves either the old or the new file, never half of one
     let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, text).with_context(|| format!("write {}", tmp.display()))?;
+    std::fs::File::create(&tmp)
+        .and_then(|mut file| {
+            file.write_all(text.as_bytes())?;
+            file.sync_all()
+        })
+        .with_context(|| format!("write {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))?;
     Ok(())
 }

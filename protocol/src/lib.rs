@@ -418,6 +418,46 @@ pub enum Direction {
     Bounce,
 }
 
+/// Steps the server can play: at least one, times are finite and not negative, and the loop takes time.
+pub fn check_steps(steps: &[Step]) -> Result<(), String> {
+    if steps.is_empty() {
+        return Err("no steps".into());
+    }
+    if let Some(s) = steps.iter().find(|s| [s.fade_in, s.hold, s.fade_out].iter().any(|t| !t.is_finite() || *t < 0.0)) {
+        return Err(format!("step '{}': times must be 0 or more seconds", s.scene));
+    }
+    if steps.iter().map(|s| s.fade_in + s.hold).sum::<f64>() <= 0.0 {
+        return Err("all steps take 0 seconds".into());
+    }
+    Ok(())
+}
+
+/// A speed the server can run: 1% to 10000% (0.01 to 100).
+pub fn check_speed(speed: f64) -> Result<(), String> {
+    if (0.01..=100.0).contains(&speed) { Ok(()) } else { Err(format!("speed {speed} must be 0.01 to 100 (1% to 10000%)")) }
+}
+
+/// A pattern the server can play; fixtures the patch doesn't have are skipped while it plays.
+pub fn check_pattern(p: &Pattern) -> Result<(), String> {
+    if p.fixtures.is_empty() {
+        return Err("no fixtures".into());
+    }
+    if p.colors.is_empty() {
+        return Err("no colours".into());
+    }
+    if p.lit == 0 || usize::from(p.lit) > p.fixtures.len() {
+        return Err(format!("lit must be 1 to {}", p.fixtures.len()));
+    }
+    if [p.fade_in, p.hold, p.fade_out, p.wait].iter().any(|t| !t.is_finite() || *t < 0.0) {
+        return Err("times must be 0 or more seconds".into());
+    }
+    if p.fade_in + p.hold + p.wait <= 0.0 {
+        return Err("fade in, hold and wait are all 0: the block would never stay anywhere".into());
+    }
+    check_speed(p.speed)?;
+    Ok(())
+}
+
 /// Function name -> level 0-255. Missing means 0 (off).
 pub type Levels = BTreeMap<String, u8>;
 
