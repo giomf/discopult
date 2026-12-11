@@ -273,7 +273,7 @@ fn App() -> impl IntoView {
                                 class:primary=move || panel_editing.get()
                                 on:click=move |_| panel_editing.update(|e| *e = !*e)
                             >
-                                {move || if panel_editing.get() { "Done" } else { "Edit panel" }}
+                                {move || if panel_editing.get() { "Done" } else { "Edit show" }}
                             </button>
                         }
                             .into_any()
@@ -1017,7 +1017,7 @@ const DEFAULT_COLOR: &str = "#f5a623";
 type WidgetChange = Box<dyn FnOnce(&mut Widget)>;
 
 /// Show mode: a panel of buttons, faders and solo groups to play functions live.
-/// While `editing` ("Edit panel" in the header) every widget turns into its settings and a row to add widgets
+/// While `editing` ("Edit show" in the header) every widget turns into its settings and a row to add widgets
 /// appears; edits are saved right away.
 #[component]
 fn Show(store: Store, editing: RwSignal<bool>) -> impl IntoView {
@@ -1080,7 +1080,7 @@ fn Show(store: Store, editing: RwSignal<bool>) -> impl IntoView {
             {move || {
                 panel
                     .with(Vec::is_empty)
-                    .then(|| view! { <p class="hint">"The panel is empty: \"Edit panel\" adds buttons and faders."</p> })
+                    .then(|| view! { <p class="hint">"The show is empty: \"Edit show\" adds buttons and faders."</p> })
             }}
         </main>
     }
