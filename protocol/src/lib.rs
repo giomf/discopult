@@ -416,6 +416,8 @@ pub enum Direction {
     Backward,
     /// There and back, staying inside the row.
     Bounce,
+    /// Every fixture once per lap, in a new order each lap.
+    Random,
 }
 
 /// Steps the server can play: at least one, times are finite and not negative, and the loop takes time.

@@ -1,6 +1,7 @@
 //! Everything that changes while running: faders, functions and their levels, and the output merge.
 
 use std::collections::{BTreeMap, HashMap};
+use std::hash::BuildHasher;
 use std::time::{Duration, Instant};
 
 use discopult_protocol::{
@@ -28,8 +29,8 @@ pub struct Live {
     /// The client editing, and the faders (and their change times) from before editing started; put back when
     /// that client ends the edit or leaves.
     before_edit: Option<(u64, [u8; UNIVERSE], [Option<Instant>; UNIVERSE])>,
-    /// When each playing function went up from level 0; chasers run from there.
-    started: HashMap<String, Instant>,
+    /// When each playing function went up from level 0, chasers run from there; and a random seed drawn then.
+    started: HashMap<String, (Instant, u64)>,
     /// Grand master, scales the whole output; 255 = full. Live only, like levels.
     pub master: u8,
     /// Output dark while on.
@@ -158,9 +159,10 @@ fn envelope(s: &Step, r: f64) -> f64 {
     }
 }
 
-/// Where the lit block of a pattern starts, position by position through one lap. Forward and backward wrap
-/// around the row; bounce stays inside it.
-fn block_starts(n: usize, lit: usize, direction: Direction) -> Vec<usize> {
+/// Where the lit block of a pattern starts, position by position through lap `lap`. Forward, backward and random
+/// wrap around the row; bounce stays inside it. Random shuffles by `seed` and the lap number, so every frame of a
+/// lap agrees.
+fn block_starts(n: usize, lit: usize, direction: Direction, seed: u64, lap: usize) -> Vec<usize> {
     match direction {
         Direction::Forward => (0..n).collect(),
         Direction::Backward => (0..n).rev().collect(),
@@ -168,31 +170,63 @@ fn block_starts(n: usize, lit: usize, direction: Direction) -> Vec<usize> {
             let last = n.saturating_sub(lit);
             (0..=last).chain((1..last).rev()).collect()
         }
+        Direction::Random => {
+            let mut order = shuffled(n, seed, lap);
+            // a lap doesn't start where the last one ended: that fixture would just stay on
+            if lap > 0 && n > 1 && order[0] == shuffled(n, seed, lap - 1)[n - 1] {
+                order.swap(0, 1);
+            }
+            order
+        }
     }
 }
 
+/// 0..n in an order picked by `seed` and `lap`: Fisher-Yates driven by splitmix64.
+fn shuffled(n: usize, seed: u64, lap: usize) -> Vec<usize> {
+    let mix = |x: u64| {
+        let z = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    let mut state = mix(seed ^ mix(lap as u64)); // mixed first, so neighbouring laps don't share a stream
+    let mut order: Vec<usize> = (0..n).collect();
+    for i in (1..n).rev() {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        order.swap(i, (mix(state) % (i as u64 + 1)) as usize);
+    }
+    order
+}
+
 /// What a pattern shows `t` seconds after it started: (fixture index, colour index, 0.0-1.0) for every fixture
-/// that is lit. Played like a chaser whose steps are the block's positions, lap after lap through the colours: each
+/// that is lit. Like a chaser whose steps are the block's positions, lap after lap through the colours: each
 /// position fades in and holds; then it fades out and, `wait` after that began, the next position starts (0 = they
 /// cross over). A fixture in two positions in a row adds both up, so with a crossover of equal fades it stays full.
-pub fn pattern_spots(p: &Pattern, t: f64) -> Vec<(usize, usize, f64)> {
+/// shortcut: a fade out longer than a whole round of colours is cut off after one round; fine for normal patterns
+/// `seed` picks the random order; it is drawn anew each time the pattern starts.
+pub fn pattern_spots(p: &Pattern, t: f64, seed: u64) -> Vec<(usize, usize, f64)> {
     let (n, lit) = (p.fixtures.len(), usize::from(p.lit));
-    if n == 0 || p.colors.is_empty() {
+    let period = p.fade_in + p.hold + p.wait; // a new position starts every period
+    if n == 0 || p.colors.is_empty() || period <= 0.0 {
         return Vec::new();
     }
-    let starts = block_starts(n, lit, p.direction);
-    // every position, then a step that lights nothing for the wait; the position's fade out runs on into it
+    let lap_len = block_starts(n, lit, p.direction, seed, 0).len(); // the same for every lap
     let position = Step { scene: String::new(), fade_in: p.fade_in, hold: p.hold, fade_out: p.fade_out };
-    let wait = Step { scene: String::new(), fade_in: 0.0, hold: p.wait, fade_out: 0.0 };
-    let steps: Vec<Step> = (0..starts.len() * p.colors.len()).flat_map(|_| [position.clone(), wait.clone()]).collect();
+    let latest = (t.max(0.0) / period) as usize;
     let mut spots: BTreeMap<(usize, usize), f64> = BTreeMap::new();
-    for (k, env) in step_envelopes(&steps, t).into_iter().step_by(2).enumerate() {
+    // positions counted from the start, so each lap knows its number: the latest and those still fading out
+    for j in (0..=latest).rev().take(lap_len * p.colors.len()) {
+        let r = t - j as f64 * period;
+        if r >= p.fade_in + p.hold + p.fade_out {
+            break; // gone, and so are all before it
+        }
+        let env = envelope(&position, r);
         if env <= 0.0 {
             continue;
         }
-        let (color, start) = (k / starts.len(), starts[k % starts.len()]);
+        let lap = j / lap_len;
+        let start = block_starts(n, lit, p.direction, seed, lap)[j % lap_len];
         for i in (start..start + lit.min(n)).map(|i| i % n) {
-            *spots.entry((i, color)).or_default() += env;
+            *spots.entry((i, lap % p.colors.len())).or_default() += env;
         }
     }
     spots.into_iter().map(|((i, c), env)| (i, c, env.min(1.0))).collect()
@@ -295,7 +329,7 @@ impl Live {
             if level == 0 {
                 continue;
             }
-            let start = self.started.get(f.name()).copied().unwrap_or(now);
+            let (start, seed) = self.started.get(f.name()).copied().unwrap_or((now, 0));
             match f {
                 Function::Scene { .. } => layers.push(Layer { values: scene, level, since: Some(start) }),
                 Function::Chaser { steps, speed, .. } => {
@@ -315,7 +349,7 @@ impl Live {
                 }
                 Function::Pattern { pattern, .. } => {
                     let t = now.saturating_duration_since(start).as_secs_f64() * pattern.speed;
-                    let spots = pattern_spots(pattern, t);
+                    let spots = pattern_spots(pattern, t, seed);
                     // a fixture no longer in the patch is skipped
                     let fixture = |i: usize| self.fixtures.iter().find(|f| f.name == pattern.fixtures[i]);
                     match &pattern.background {
@@ -429,7 +463,7 @@ impl Live {
             Some(existing) => {
                 // a new speed while it runs: it goes on from where it is, faster or slower, instead of jumping
                 let (old, new) = (existing.speed(), function.speed());
-                if let Some(start) = self.started.get_mut(function.name())
+                if let Some((start, _)) = self.started.get_mut(function.name())
                     && old != new
                 {
                     let now = Instant::now();
@@ -549,7 +583,9 @@ impl Live {
         if level == 0 {
             self.started.remove(name);
         } else if self.level(name) == 0 {
-            self.started.insert(name.to_owned(), Instant::now());
+            // std's per-instance random hash keys: a fresh random seed without a dependency
+            let seed = std::hash::RandomState::new().hash_one(name);
+            self.started.insert(name.to_owned(), (Instant::now(), seed));
         }
         self.levels.insert(name.to_owned(), level);
         true
@@ -753,19 +789,19 @@ mod tests {
         assert_eq!(live.functions[2].name(), "chase");
 
         assert!(live.set_level("chase", 255));
-        let t0 = live.started["chase"];
+        let t0 = live.started["chase"].0;
         let at = |live: &Live, s: f64| live.output_at(t0 + std::time::Duration::from_secs_f64(s));
         assert_eq!(&at(&live, 0.5)[..4], &[0, 255, 0, 0]); // step 1: red
         assert_eq!(&at(&live, 1.5)[..4], &[0, 0, 0, 255]); // step 2: blue
         assert_eq!(&at(&live, 2.5)[..4], &[0, 255, 0, 0]); // looped
 
         live.set_level("chase", 128); // level scales, the run goes on
-        assert_eq!(live.started["chase"], t0);
+        assert_eq!(live.started["chase"].0, t0);
         assert_eq!(at(&live, 0.5)[1], 128);
         live.set_level("chase", 0);
         assert!(!live.started.contains_key("chase"));
         live.set_level("chase", 255);
-        assert!(live.started["chase"] >= t0); // starts over
+        assert!(live.started["chase"].0 >= t0); // starts over
 
         assert!(live.delete("red")); // a step whose scene is gone is skipped
         assert_eq!(&at(&live, 0.5)[..4], &[0, 0, 0, 0]);
@@ -786,14 +822,14 @@ mod tests {
 
         live.record_chaser("chase", steps(), 2.0).unwrap();
         live.set_level("chase", 255);
-        let t0 = live.started["chase"];
+        let t0 = live.started["chase"].0;
         let at = |live: &Live, s: f64| live.output_at(t0 + Duration::from_secs_f64(s));
         assert_eq!(&at(&live, 0.25)[..4], &[0, 255, 0, 0]); // a
         assert_eq!(&at(&live, 0.75)[..4], &[0, 0, 0, 255]); // already b: twice as fast
 
         // 1.5 s into the loop at 1x: b. At 2x without care that would be 3 s, the start again (a); it stays b
         live.record_chaser("chase", steps(), 1.0).unwrap();
-        live.started.insert("chase".into(), Instant::now() - Duration::from_millis(1500));
+        live.started.insert("chase".into(), (Instant::now() - Duration::from_millis(1500), 0));
         assert_eq!(&live.output()[..4], &[0, 0, 0, 255]);
         live.record_chaser("chase", steps(), 2.0).unwrap();
         assert_eq!(&live.output()[..4], &[0, 0, 0, 255]);
@@ -880,7 +916,7 @@ mod tests {
         live.set(0, 0);
 
         live.set_level("fast", 128);
-        let t0 = live.started["fast"];
+        let t0 = live.started["fast"].0;
         let out = live.output_at(t0);
         assert_eq!(&out[..2], &[128, 100]); // dimmer scaled by level, strobe not
 
@@ -901,7 +937,7 @@ mod tests {
         live.set_level("open", 0);
         live.record_chaser("chase", vec![step("fast", 0.5, 0.5, 0.0), step("open", 0.5, 0.5, 0.0)], 1.0).unwrap();
         live.set_level("chase", 255);
-        let t0 = live.started["chase"];
+        let t0 = live.started["chase"].0;
         let at = |live: &Live, s: f64| live.output_at(t0 + Duration::from_secs_f64(s));
         assert_eq!(at(&live, 0.1)[1], 100); // step 1 fading in: strobe already there
         assert_eq!(at(&live, 1.1)[1], 0); // step 2 began at 1.0
@@ -928,9 +964,14 @@ mod tests {
         }
     }
 
+    /// A pattern's spots `t` seconds in, always with the same seed.
+    fn spots(p: &Pattern, t: f64) -> Vec<(usize, usize, f64)> {
+        pattern_spots(p, t, 0)
+    }
+
     /// The lit (fixture, colour) pairs at full `t` seconds in.
     fn lit_at(p: &Pattern, t: f64) -> Vec<(usize, usize)> {
-        pattern_spots(p, t).into_iter().filter(|s| s.2 == 1.0).map(|(i, c, _)| (i, c)).collect()
+        spots(p, t).into_iter().filter(|s| s.2 == 1.0).map(|(i, c, _)| (i, c)).collect()
     }
 
     #[test]
@@ -954,6 +995,22 @@ mod tests {
         // forward with a wider block wraps around the end
         let p = pattern(3, 2, 0.0, Direction::Forward);
         assert_eq!(lit_at(&p, 2.5), [(0, 0), (2, 0)]);
+
+        // random: every fixture once per lap in the lap's colour, and not the same order every lap
+        let p = pattern(6, 1, 0.0, Direction::Random);
+        let laps: Vec<Vec<(usize, usize)>> =
+            (0..50).map(|lap| (0..6).map(|k| lit_at(&p, (lap * 6 + k) as f64 + 0.5)[0]).collect()).collect();
+        for (lap, run) in laps.iter().enumerate() {
+            let mut fixtures: Vec<usize> = run.iter().map(|&(i, _)| i).collect();
+            fixtures.sort();
+            assert_eq!(fixtures, [0, 1, 2, 3, 4, 5]);
+            assert!(run.iter().all(|&(_, c)| c == lap % 2));
+        }
+        assert!(laps.windows(2).all(|w| w[0].iter().map(|s| s.0).ne(w[1].iter().map(|s| s.0))));
+        assert!(laps.windows(2).all(|w| w[0][5].0 != w[1][0].0)); // a lap never starts where the last one ended
+        // another start, another seed: another order
+        let first_lap = |seed| (0..6).map(|k| pattern_spots(&p, k as f64 + 0.5, seed)[0].0).collect::<Vec<_>>();
+        assert!((1..5).any(|seed| first_lap(seed) != first_lap(0)));
     }
 
     #[test]
@@ -961,38 +1018,38 @@ mod tests {
         // 4 lamps: each fades in 1 s, holds 1 s, fades out 1 s; the next starts 11 s after the fade out began, so
         // after 10 s with nothing lit
         let p = Pattern { fade_in: 1.0, hold: 1.0, fade_out: 1.0, wait: 11.0, ..pattern(4, 1, 0.0, Direction::Forward) };
-        assert_eq!(pattern_spots(&p, 0.5), [(0, 0, 0.5)]); // F0 coming up
-        assert_eq!(pattern_spots(&p, 1.5), [(0, 0, 1.0)]); // holding
-        assert_eq!(pattern_spots(&p, 2.5), [(0, 0, 0.5)]); // going down
-        assert!(pattern_spots(&p, 3.5).is_empty()); // the pause
-        assert!(pattern_spots(&p, 12.9).is_empty());
-        assert_eq!(pattern_spots(&p, 13.5), [(1, 0, 0.5)]); // F1 comes up
+        assert_eq!(spots(&p, 0.5), [(0, 0, 0.5)]); // F0 coming up
+        assert_eq!(spots(&p, 1.5), [(0, 0, 1.0)]); // holding
+        assert_eq!(spots(&p, 2.5), [(0, 0, 0.5)]); // going down
+        assert!(spots(&p, 3.5).is_empty()); // the pause
+        assert!(spots(&p, 12.9).is_empty());
+        assert_eq!(spots(&p, 13.5), [(1, 0, 0.5)]); // F1 comes up
 
         // wait = fade out: one right after the other, no pause and no overlap
         let p = Pattern { wait: 1.0, ..p };
-        assert_eq!(pattern_spots(&p, 2.5), [(0, 0, 0.5)]);
-        assert_eq!(pattern_spots(&p, 3.5), [(1, 0, 0.5)]);
+        assert_eq!(spots(&p, 2.5), [(0, 0, 0.5)]);
+        assert_eq!(spots(&p, 3.5), [(1, 0, 0.5)]);
     }
 
     #[test]
     fn pattern_moves_with_a_crossover_then_holds() {
         // 5 fixtures, 1 s per position: fade in and out 0.5 s, then hold 0.5 s
         let p = pattern(5, 1, 0.5, Direction::Forward);
-        assert_eq!(pattern_spots(&p, 0.75), [(0, 0, 1.0)]); // F0 holds
-        assert_eq!(pattern_spots(&p, 1.25), [(0, 0, 0.5), (1, 0, 0.5)]); // F0 goes while F1 comes, at the same time
-        assert_eq!(pattern_spots(&p, 1.75), [(1, 0, 1.0)]); // F1 holds
+        assert_eq!(spots(&p, 0.75), [(0, 0, 1.0)]); // F0 holds
+        assert_eq!(spots(&p, 1.25), [(0, 0, 0.5), (1, 0, 0.5)]); // F0 goes while F1 comes, at the same time
+        assert_eq!(spots(&p, 1.75), [(1, 0, 1.0)]); // F1 holds
 
         // a comet: hard front, a tail over two positions
         let comet = Pattern { fade_out: 2.0, ..pattern(5, 1, 0.0, Direction::Forward) };
-        assert_eq!(pattern_spots(&comet, 2.5), [(0, 0, 0.25), (1, 0, 0.75), (2, 0, 1.0)]);
+        assert_eq!(spots(&comet, 2.5), [(0, 0, 0.25), (1, 0, 0.75), (2, 0, 1.0)]);
         // the tail runs on across the loop end (blue F4 into red F0), but not into the first loop
-        assert_eq!(pattern_spots(&comet, 0.5), [(0, 0, 1.0)]);
-        assert!(pattern_spots(&comet, 10.5).contains(&(4, 1, 0.75)));
+        assert_eq!(spots(&comet, 0.5), [(0, 0, 1.0)]);
+        assert!(spots(&comet, 10.5).contains(&(4, 1, 0.75)));
 
         // F1 is in two positions in a row: going out of one and into the next adds up, it stays full
         let p = pattern(3, 2, 0.5, Direction::Forward);
-        assert!(pattern_spots(&p, 1.25).contains(&(1, 0, 1.0)));
-        assert!(pattern_spots(&pattern(0, 1, 0.0, Direction::Forward), 1.0).is_empty()); // nothing to run: dark
+        assert!(spots(&p, 1.25).contains(&(1, 0, 1.0)));
+        assert!(spots(&pattern(0, 1, 0.0, Direction::Forward), 1.0).is_empty()); // nothing to run: dark
     }
 
     #[test]
@@ -1012,7 +1069,7 @@ mod tests {
         assert_eq!(live.functions[0].kind(), "Pattern");
 
         live.set_level("run", 255);
-        let t0 = live.started["run"];
+        let t0 = live.started["run"].0;
         let at = |live: &Live, s: f64| live.output_at(t0 + Duration::from_secs_f64(s));
         assert_eq!(&at(&live, 0.5)[..4], &[255, 255, 0, 0]); // A red: dimmer full, red from the mix
         assert_eq!(&at(&live, 1.5)[..4], &[0, 0, 255, 255]); // B
@@ -1033,7 +1090,7 @@ mod tests {
         p.background = Some(discopult_protocol::PatternColor { mix: [("Red".into(), 55)].into() });
         live.record_pattern("run", p).unwrap();
         live.set_level("run", 255);
-        let t0 = live.started["run"];
+        let t0 = live.started["run"].0;
         let at = |live: &Live, s: f64| live.output_at(t0 + Duration::from_secs_f64(s));
 
         assert_eq!(&at(&live, 0.75)[..4], &[255, 255, 255, 55]); // A holds the colour, B the background (dimmer full)

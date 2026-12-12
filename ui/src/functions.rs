@@ -1063,6 +1063,7 @@ fn PatternEditor(edit: RwSignal<Option<Edit>>, fixtures: RwSignal<Vec<Fixture>>)
                         let d = match event_target_value(&ev).as_str() {
                             "backward" => Direction::Backward,
                             "bounce" => Direction::Bounce,
+                            "random" => Direction::Random,
                             _ => Direction::Forward,
                         };
                         update_pattern(edit, |p| p.direction = d);
@@ -1070,6 +1071,7 @@ fn PatternEditor(edit: RwSignal<Option<Edit>>, fixtures: RwSignal<Vec<Fixture>>)
                         <option value="forward" selected=move || direction() == Direction::Forward>"Forward"</option>
                         <option value="backward" selected=move || direction() == Direction::Backward>"Backward"</option>
                         <option value="bounce" selected=move || direction() == Direction::Bounce>"Bounce"</option>
+                        <option value="random" selected=move || direction() == Direction::Random>"Random"</option>
                     </select>
                 </label>
             </div>
