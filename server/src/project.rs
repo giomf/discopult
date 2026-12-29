@@ -1,6 +1,6 @@
-//! Fixture files (<data>/fixtures/*.toml) and projects (<data>/projects/*.toml), read at startup.
+//! Fixture files (<data>/fixtures/*.toml) and projects (<data>/projects/*.toml), read at startup and on import.
 //! A project patches fixtures to DMX addresses and holds the functions; the patch is checked before
-//! the server starts, functions are written back by the server (only the `[[function]]` part is touched).
+//! it is used, functions are written back by the server (the patch isn't touched).
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail};
 use discopult_protocol::{Channel, ChannelKind, Fixture, Function, Panel, UNIVERSE, Widget};
 use serde::{Deserialize, Serialize};
+
+use crate::live::Live;
 
 /// One fixture model, e.g. fixtures/marslite-led-8ch.toml.
 #[derive(Debug, Deserialize)]
@@ -44,6 +46,9 @@ fn check_fixture(def: &FixtureDef) -> anyhow::Result<()> {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Project {
+    /// Shown in the UI. Without one it goes by its file's name.
+    #[serde(default)]
+    name: String,
     #[serde(default)]
     patch: Vec<PatchEntry>,
     #[serde(default)]
@@ -72,12 +77,8 @@ struct PatchEntry {
 }
 
 pub struct Loaded {
-    pub name: String,
     pub path: PathBuf,
-    /// Sorted by address.
-    pub fixtures: Vec<Fixture>,
-    pub functions: Vec<Function>,
-    pub panel: Panel,
+    pub live: Live,
 }
 
 /// `*.toml` files in `dir` as (name without .toml, path), sorted by name.
@@ -112,7 +113,15 @@ pub fn load(data: &Path, name: Option<&str>) -> anyhow::Result<Loaded> {
         (None, [only]) => only,
         (None, _) => bail!("set DISCOPULT_PROJECT to one of: {}", names.join(", ")),
     };
-    let project: Project = parse(path)?;
+    let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let live = from_text(data, &text, name).with_context(|| path.display().to_string())?;
+    Ok(Loaded { path: path.clone(), live })
+}
+
+/// Check a project file's text against the fixtures in `data` and make it ready to run. `file_name` (without .toml) is
+/// its name if the text has none.
+pub fn from_text(data: &Path, text: &str, file_name: &str) -> anyhow::Result<Live> {
+    let project: Project = toml::from_str(text)?;
 
     let mut defs = HashMap::new();
     for (id, path) in toml_files(&data.join("fixtures"))? {
@@ -122,11 +131,14 @@ pub fn load(data: &Path, name: Option<&str>) -> anyhow::Result<Loaded> {
     }
 
     let functions = project.function;
-    let fixtures = resolve_patch(&defs, project.patch).with_context(|| path.display().to_string())?;
-    check_functions(&functions, &fixtures).with_context(|| path.display().to_string())?;
+    let fixtures = resolve_patch(&defs, project.patch)?;
+    check_functions(&functions, &fixtures)?;
     let panel = Panel { columns: project.show.columns, rows: project.show.rows, widgets: project.widget };
-    panel.check().map_err(|e| anyhow::anyhow!("{}: show: {e}", path.display()))?;
-    Ok(Loaded { name: name.clone(), path: path.clone(), fixtures, functions, panel })
+    panel.check().map_err(|e| anyhow::anyhow!("show: {e}"))?;
+    let mut live = Live::new(fixtures, functions);
+    live.panel = panel;
+    live.name = if project.name.trim().is_empty() { file_name.to_owned() } else { project.name };
+    Ok(live)
 }
 
 /// Turn patch entries into fixtures and check they fit in the universe without overlapping.
@@ -207,14 +219,19 @@ fn check_functions(functions: &[Function], fixtures: &[Fixture]) -> anyhow::Resu
     Ok(())
 }
 
-/// Replace the `[[function]]` and `[[widget]]` entries and `[show]` of the project file, keeping everything else as
+/// Replace the name, the `[[function]]` and `[[widget]]` entries and `[show]` of the project file, keeping everything else as
 /// written.
 /// Scene values are written in patch order, one inline table per fixture.
-pub fn save(path: &Path, functions: &[Function], panel: &Panel, fixtures: &[Fixture]) -> anyhow::Result<()> {
+pub fn save(path: &Path, name: &str, functions: &[Function], panel: &Panel, fixtures: &[Fixture]) -> anyhow::Result<()> {
     use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
 
     let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     let mut doc: DocumentMut = text.parse().with_context(|| path.display().to_string())?;
+
+    // only when it changed, so a comment behind it stays
+    if doc.get("name").and_then(Item::as_str) != Some(name) {
+        doc.insert("name", value(name));
+    }
 
     let mut list = ArrayOfTables::new();
     for function in functions {
@@ -276,8 +293,12 @@ pub fn save(path: &Path, functions: &[Function], panel: &Panel, fixtures: &[Fixt
         }
         text.push_str(&widgets.to_string());
     }
+    write(path, &text)
+}
 
-    // temp file, synced, then rename: a power cut leaves either the old or the new file, never half of one
+/// Replace the file at `path`: temp file, synced, then rename, so a power cut leaves either the old or the new file,
+/// never half of one.
+pub fn write(path: &Path, text: &str) -> anyhow::Result<()> {
     let tmp = path.with_extension("toml.tmp");
     std::fs::File::create(&tmp)
         .and_then(|mut file| {
@@ -456,10 +477,10 @@ mod tests {
             },
         ];
         let panel = Panel { columns: 5, rows: 4, widgets };
-        save(&path, &functions, &panel, &fixtures).unwrap();
+        save(&path, "Garden \"24\"", &functions, &panel, &fixtures).unwrap();
 
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.starts_with(patch_text), "patch part changed:\n{text}");
+        assert!(text.starts_with("name = ") && text.contains(patch_text), "name missing or patch part changed:\n{text}");
         assert!(text.contains("type = \"scene\"\nname = \"Red wash\""), "unexpected function format:\n{text}");
         assert!(text.contains(r#""LED 1" = { c0 = 9, c2 = 255 }"#), "unexpected scene format:\n{text}");
         let project: Project = parse(&path).unwrap();
@@ -469,6 +490,7 @@ mod tests {
             text.contains("[function.pattern]\nfixtures = [\"LED 1\"]\nlit = 1\nfade_in = 0.1\nhold = 0.25\nfade_out = 0.5\nwait = 3.0\ndirection = \"bounce\"\nspeed = 1.5\n\n[function.pattern.background]\nmix = { Blue = 60 }\n\n[[function.pattern.colors]]\nmix = { Red = 255, UV = 40 }"),
             "unexpected pattern format:\n{text}"
         );
+        assert_eq!(project.name, "Garden \"24\"");
         assert_eq!(project.function, functions);
         assert_eq!((project.show.columns, project.show.rows, &project.widget), (5, 4, &panel.widgets));
         assert!(text.contains("[show]\ncolumns = 5\nrows = 4\n"), "show size missing:\n{text}");
@@ -477,11 +499,11 @@ mod tests {
             "unexpected widget format:\n{text}"
         );
         assert!(text.find("[[function]]") < text.find("[[widget]]"), "widgets must come last:\n{text}");
-        save(&path, &functions, &panel, &fixtures).unwrap(); // saving what was loaded changes nothing
+        save(&path, &project.name, &functions, &panel, &fixtures).unwrap(); // saving what was loaded changes nothing
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
 
-        save(&path, &[], &Panel::new(), &fixtures).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap().trim_end(), format!("{patch_text}\n[show]\ncolumns = 14\nrows = 7"));
+        save(&path, "Empty", &[], &Panel::new(), &fixtures).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim_end(), format!("name = \"Empty\"\n{patch_text}\n[show]\ncolumns = 14\nrows = 7"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

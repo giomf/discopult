@@ -10,7 +10,7 @@ ui:
 run: ui
     cargo run -p discopult
 
-# UI with live reload on :3000, proxying /ws to a running server on :8080
+# UI with live reload on :3000, proxying /ws and /project to a running server on :8080
 dev-ui:
     cd ui && trunk serve
 

@@ -73,8 +73,8 @@ fn apply(state: &AppState, from: u64, msg: ClientMsg) {
     };
     // a refused change is only logged
     let done = |result: Result<(), String>| result.inspect_err(|e| log::warn!("client {from}: {e}")).is_ok();
-    // what the message changed in the project file: both are saved, the function list also goes to every desk
-    let (mut functions, mut panel) = (false, false);
+    // what the message changed in the project file: all are saved, the function list also goes to every desk
+    let (mut functions, mut panel, mut renamed) = (false, false, false);
     let mut live = state.live();
     match msg {
         ClientMsg::Set { ch, v } => {
@@ -130,6 +130,14 @@ fn apply(state: &AppState, from: u64, msg: ClientMsg) {
                 broadcast(true, ServerMsg::Panel { panel: live.panel.clone() });
             }
         },
+        ClientMsg::ProjectName { name } => match name.trim() {
+            "" => log::warn!("client {from}: project name is empty"),
+            name => {
+                live.name = name.to_owned();
+                broadcast(true, ServerMsg::ProjectName { name: live.name.clone() });
+                renamed = true;
+            }
+        },
         ClientMsg::FunctionDelete { name } => functions = live.delete(&name),
         ClientMsg::FunctionsClear => {
             live.clear_functions();
@@ -145,21 +153,21 @@ fn apply(state: &AppState, from: u64, msg: ClientMsg) {
     if functions {
         broadcast(true, live.functions_msg());
     }
-    if functions || panel {
+    if functions || panel || renamed {
         drop(live);
         save(state);
     }
 }
 
-/// Write the functions and the panel to the project file. Takes the snapshot under `save_lock`, so the last save
+/// Write the name, the functions and the panel to the project file. Takes the snapshot under `save_lock`, so the last save
 /// always has the latest functions even when two clients record at once.
 fn save(state: &AppState) {
     let _guard = state.save_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (functions, panel, fixtures) = {
+    let (name, functions, panel, fixtures) = {
         let live = state.live();
-        (live.functions().to_vec(), live.panel.clone(), live.fixtures.clone())
+        (live.name.clone(), live.functions().to_vec(), live.panel.clone(), live.fixtures.clone())
     };
-    if let Err(e) = crate::project::save(&state.project_path, &functions, &panel, &fixtures) {
+    if let Err(e) = crate::project::save(&state.project_path, &name, &functions, &panel, &fixtures) {
         // shortcut: only logged, the browser isn't told; functions stay in memory until the next save works
         log::error!("saving the project failed: {e:#}");
     }
@@ -191,7 +199,7 @@ mod tests {
 
     #[test]
     fn set_updates_and_broadcasts_and_rejects_out_of_range() {
-        let state = AppState::new(Live::new(vec![], vec![]), Default::default());
+        let state = AppState::new(Live::new(vec![], vec![]), Default::default(), Default::default());
         let mut rx = state.tx.subscribe();
         apply(&state, 1, ClientMsg::Set { ch: 511, v: 42 });
         assert_eq!(state.live().faders[511], 42);

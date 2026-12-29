@@ -7,9 +7,10 @@ use discopult_protocol::{ChannelKind, ClientMsg, Fixture, Function, Levels, Pane
 use leptos::callback::{Callable, Callback};
 use leptos::ev::MouseEvent;
 use leptos::prelude::*;
-use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
-use web_sys::{HtmlInputElement, MessageEvent, WebSocket};
+use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen_futures::JsFuture;
+use web_sys::{File, HtmlInputElement, MessageEvent, RequestInit, Response, WebSocket};
 
 use crate::functions::{Edit, FunctionBar, FunctionsView};
 use crate::show::Show;
@@ -36,15 +37,110 @@ fn confirm(question: &str) -> bool {
     web_sys::window().and_then(|w| w.confirm_with_message(question).ok()).unwrap_or(false)
 }
 
+/// The text typed, trimmed; None if cancelled or left empty.
+fn prompt(question: &str, default: &str) -> Option<String> {
+    let text = web_sys::window()?.prompt_with_message_and_default(question, default).ok()??;
+    Some(text.trim().to_owned()).filter(|t| !t.is_empty())
+}
+
 fn alert(message: &str) {
     if let Some(w) = web_sys::window() {
         let _ = w.alert_with_message(message);
     }
 }
 
+/// Upload a project file. Err: why the server refused it. On success every desk gets the new project over the socket.
+async fn upload_project(file: &File) -> Result<(), String> {
+    let failed = |e: JsValue| format!("The server can't be reached: {e:?}");
+    let init = RequestInit::new();
+    init.set_method("PUT");
+    init.set_body(file);
+    let request = web_sys::window().expect("window").fetch_with_str_and_init("/project", &init);
+    let response: Response = JsFuture::from(request).await.map_err(failed)?.unchecked_into();
+    if response.ok() {
+        return Ok(());
+    }
+    let reason = JsFuture::from(response.text().map_err(failed)?).await.map_err(failed)?;
+    Err(reason.as_string().unwrap_or_default())
+}
+
+/// The app's and the project's name, which open the project menu.
+/// New: start over with the same patch. Export: download the project file. Import: replace the project with such a file.
+#[component]
+fn ProjectMenu(name: RwSignal<String>, panel: RwSignal<Panel>) -> impl IntoView {
+    let new_project = move |_| {
+        // the patch stays: it can't be made in the UI, and without it there is nothing to control
+        let question = "Name of the new project:\n\nIt replaces the current one: all functions and the show are deleted, \
+                        and lost unless you exported them. The faders reset. The patched fixtures stay.";
+        if let Some(name) = prompt(question, "") {
+            send(&ClientMsg::ProjectName { name });
+            send(&ClientMsg::FunctionsClear);
+            send(&ClientMsg::Clear);
+            panel.set(Panel::new()); // the server doesn't echo it to the sender
+            send(&ClientMsg::PanelSet { panel: Panel::new() });
+        }
+    };
+    let rename = move |_| {
+        if let Some(name) = prompt("Project name:", &name.get_untracked()) {
+            send(&ClientMsg::ProjectName { name });
+        }
+    };
+    let menu = NodeRef::<leptos::html::Div>::new();
+    let close = move |_| {
+        if let Some(menu) = menu.get_untracked() {
+            let _ = menu.hide_popover();
+        }
+    };
+    let picker = NodeRef::<leptos::html::Input>::new();
+    let picked = move |_| {
+        let Some(input) = picker.get_untracked() else { return };
+        let Some(file) = input.files().and_then(|f| f.get(0)) else { return };
+        input.set_value(""); // so picking the same file again counts as a change
+        let question = format!(
+            "Replace the current project with \"{}\"?\n\nThe current one is lost unless you exported it. \
+             Playing functions stop and the faders reset.",
+            file.name()
+        );
+        if confirm(&question) {
+            leptos::task::spawn_local(async move {
+                if let Err(e) = upload_project(&file).await {
+                    alert(&format!("Import failed.\n\n{e}"));
+                }
+            });
+        }
+    };
+    view! {
+        <div>
+            <h1>
+                <button class="app-name" popovertarget="project-menu" title="Project: new, rename, import, export">
+                    "discopult"
+                    <span class="project-name">{move || name.get()}</span>
+                    <span aria-hidden="true">"▾"</span>
+                </button>
+            </h1>
+            // a native popover: a tap outside or Esc closes it; so does choosing something
+            <div id="project-menu" class="menu" popover="auto" node_ref=menu on:click=close>
+                <button on:click=new_project>"New project…"</button>
+                <button on:click=rename>"Rename project…"</button>
+                <button on:click=move |_| {
+                    if let Some(input) = picker.get_untracked() {
+                        input.click();
+                    }
+                }>"Import project…"</button>
+                <a href="/project" download=move || format!("{}.toml", name.get())>"Export project"</a>
+            </div>
+            // outside the menu, whose clicks close it; no `accept`: iPads may grey out .toml files with it, and the
+            // server checks the content anyway
+            <input type="file" hidden node_ref=picker on:change=picked />
+        </div>
+    }
+}
+
 /// Everything the server tells us; one signal per channel so a change re-renders only that fader.
 #[derive(Clone)]
 struct Store {
+    /// The project's name.
+    name: RwSignal<String>,
     chans: Vec<RwSignal<u8>>,
     fixtures: RwSignal<Vec<Fixture>>,
     functions: RwSignal<Vec<Function>>,
@@ -73,7 +169,8 @@ fn connect(store: Store, online: RwSignal<bool>) {
             }
         };
         match serde_json::from_str(&text) {
-            Ok(ServerMsg::Full { values, output, fixtures, functions, levels, master, blackout, panel }) => {
+            Ok(ServerMsg::Full { name, values, output, fixtures, functions, levels, master, blackout, panel }) => {
+                store.name.set(name);
                 set_all(values);
                 store.output.set(output);
                 store.fixtures.set(fixtures);
@@ -86,6 +183,7 @@ fn connect(store: Store, online: RwSignal<bool>) {
             Ok(ServerMsg::Master { level }) => store.master.set(level),
             Ok(ServerMsg::Blackout { on }) => store.blackout.set(on),
             Ok(ServerMsg::Panel { panel }) => store.panel.set(panel),
+            Ok(ServerMsg::ProjectName { name }) => store.name.set(name),
             Ok(ServerMsg::Ch { ch, v }) => {
                 if let Some(sig) = store.chans.get(usize::from(ch)) {
                     sig.set(v);
@@ -134,6 +232,7 @@ enum Programmer {
 #[component]
 fn App() -> impl IntoView {
     let store = Store {
+        name: RwSignal::new(String::new()),
         chans: (0..UNIVERSE).map(|_| RwSignal::new(0)).collect(),
         fixtures: RwSignal::new(Vec::new()),
         functions: RwSignal::new(Vec::new()),
@@ -160,7 +259,7 @@ fn App() -> impl IntoView {
     });
 
     let output = store.output;
-    let (master, blackout) = (store.master, store.blackout);
+    let (master, blackout, panel) = (store.master, store.blackout, store.panel);
 
     let mode_button = move |m: Mode, label: &'static str| {
         view! {
@@ -203,7 +302,7 @@ fn App() -> impl IntoView {
                 class:online=move || online.get()
                 title=move || if online.get() { "Connected" } else { "Offline" }
             ></span>
-            <h1>"discopult"</h1>
+            <ProjectMenu name=store.name panel=panel />
             <nav aria-label="Mode">{mode_button(Mode::Program, "Program")} {mode_button(Mode::Show, "Show")}</nav>
             // the current mode's own tools; everything else in the header is the same in every mode
             <div class="mode-tools">

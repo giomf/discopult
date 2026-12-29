@@ -39,6 +39,8 @@ pub enum ClientMsg {
     Blackout { on: bool },
     /// Replace the Show panel (sent whole on every edit; it is small).
     PanelSet { panel: Panel },
+    /// Name the project.
+    ProjectName { name: String },
 }
 
 /// One control on the Show panel, at its place on the grid; its size comes with its type. Widgets refer to functions
@@ -469,6 +471,8 @@ pub type Levels = BTreeMap<String, u8>;
 pub enum ServerMsg {
     /// Everything, sent on connect (and after a client fell behind).
     Full {
+        /// The project's name.
+        name: String,
         values: Vec<u8>,
         output: Vec<u8>,
         fixtures: Vec<Fixture>,
@@ -491,6 +495,8 @@ pub enum ServerMsg {
     Blackout { on: bool },
     /// The Show panel changed.
     Panel { panel: Panel },
+    /// The project got another name.
+    ProjectName { name: String },
 }
 
 #[cfg(test)]

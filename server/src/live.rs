@@ -10,6 +10,8 @@ use discopult_protocol::{
 };
 
 pub struct Live {
+    /// The project's name; saved with the functions.
+    pub name: String,
     pub fixtures: Vec<Fixture>,
     pub faders: [u8; UNIVERSE],
     /// Private: `layers` must follow every change, see `relayer`.
@@ -277,6 +279,7 @@ impl Live {
             }
         }
         let mut live = Self {
+            name: String::new(),
             fixtures,
             faders: home,
             functions,
@@ -294,6 +297,11 @@ impl Live {
         };
         live.relayer();
         live
+    }
+
+    /// Run another project from here on. Nothing of it plays yet and the faders are at home; master and blackout stay.
+    pub fn replace(&mut self, new: Live) {
+        *self = Self { master: self.master, blackout: self.blackout, ..new };
     }
 
     fn relayer(&mut self) {
@@ -593,6 +601,7 @@ impl Live {
 
     pub fn full(&self) -> ServerMsg {
         ServerMsg::Full {
+            name: self.name.clone(),
             values: self.faders.to_vec(),
             output: self.output().to_vec(),
             fixtures: self.fixtures.clone(),
